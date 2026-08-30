@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1089412886559",
+    "project_id": "collegebustracker-521ce",
+    "storage_bucket": "collegebustracker-521ce.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1089412886559:android:ee375e7a6a5cb001c2652a",
+        "android_client_info": {
+          "package_name": "com.example.collegebustracker"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDu5AaUlBKZ745O2yTT0VQF7Bi30nauUuA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

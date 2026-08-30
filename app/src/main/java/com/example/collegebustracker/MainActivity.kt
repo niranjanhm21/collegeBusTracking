@@ -6,14 +6,21 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
 import com.example.collegebustracker.ui.theme.CollegeBusTrackerTheme
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
 
@@ -23,87 +30,80 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             CollegeBusTrackerTheme {
-                BusScreen()
+                LoginScreen()
             }
         }
     }
 }
 
 @Composable
-fun BusScreen() {
+fun LoginScreen() {
 
-    var busNumber by remember { mutableStateOf("Loading...") }
-    var driverName by remember { mutableStateOf("") }
-    var latitude by remember { mutableStateOf("") }
-    var longitude by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("") }
+    var email by remember {
+        mutableStateOf("")
+    }
 
-    LaunchedEffect(Unit) {
-
-        FirebaseFirestore.getInstance()
-            .collection("buses")
-            .whereEqualTo("busNumber", "BUS001")
-            .addSnapshotListener { documents, error ->
-
-                if (error != null) {
-                    busNumber = "Error: ${error.message}"
-                    return@addSnapshotListener
-                }
-
-                if (documents != null && !documents.isEmpty) {
-
-                    val bus = documents.documents[0]
-
-                    busNumber =
-                        bus.getString("busNumber") ?: "Unknown"
-
-                    driverName =
-                        bus.getString("driverName") ?: "Unknown"
-
-                    latitude =
-                        bus.getDouble("latitude")?.toString() ?: "Unknown"
-
-                    longitude =
-                        bus.getDouble("longitude")?.toString() ?: "Unknown"
-
-                    status =
-                        bus.getString("status") ?: "Unknown"
-
-                } else {
-                    busNumber = "Bus not found"
-                }
-            }
+    var password by remember {
+        mutableStateOf("")
     }
 
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
 
         Text(
-            text = busNumber,
-            fontSize = 28.sp
+            text = "College Bus Tracker",
+            style = MaterialTheme.typography.headlineMedium
         )
 
-        Text(
-            text = "Driver: $driverName",
-            fontSize = 20.sp
+        Spacer(
+            modifier = Modifier.height(32.dp)
         )
 
-        Text(
-            text = "Latitude: $latitude",
-            fontSize = 18.sp
+        OutlinedTextField(
+            value = email,
+            onValueChange = {
+                email = it
+            },
+            label = {
+                Text("Email")
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
         )
 
-        Text(
-            text = "Longitude: $longitude",
-            fontSize = 18.sp
+        Spacer(
+            modifier = Modifier.height(16.dp)
         )
 
-        Text(
-            text = "Status: $status",
-            fontSize = 18.sp
+        OutlinedTextField(
+            value = password,
+            onValueChange = {
+                password = it
+            },
+            label = {
+                Text("Password")
+            },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth()
         )
+
+        Spacer(
+            modifier = Modifier.height(24.dp)
+        )
+
+        Button(
+            onClick = {
+                // Firebase login will be added in the next step
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("LOGIN")
+        }
     }
 }

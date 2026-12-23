@@ -34,13 +34,6 @@
       ]
     },
     {
-      "collectionGroup": "auditLogs",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "createdAt", "order": "DESCENDING" }
-      ]
-    },
-    {
       "collectionGroup": "studentStatus",
       "queryScope": "COLLECTION",
       "fields": [

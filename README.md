@@ -22,7 +22,7 @@
 
 ## 🔒 What's New in 2.0 (`security-upgrade` branch)
 
-1. **Hardened Firestore Security Rules** (`firestore.rules`, 979 lines — *validated via dry-run; NOT deployed to production yet*):
+1. **Hardened Firestore Security Rules** (`firestore.rules`, 979 lines — *deployed live on `collegebustracker-521ce`*):
    - Eliminated blanket `allow read: if isAuthenticated()` on `buses`, `routes`, and `driverStatus` — reads are now bus-scoped (`isAdmin() || isSameBus(...)`).
    - Custom-claim-first RBAC with safe migration fallback to admin-controlled `users/{uid}`.
    - Separated private `sosAlerts` (Admin & assigned Driver only) from sanitized student-facing `busNotices`.
@@ -59,7 +59,7 @@
 | Android Lint (`lintDebug`) | ✅ **0 errors** | 40 warning/info hints |
 | Cloud Functions Build (`tsc`) | ✅ **Passing** | `functions/src/index.ts`, `functions/src/core.ts` |
 | Cloud Functions Tests (`jest`) | ✅ **12 / 12 passing** | Includes replay & concurrent double-redemption tests |
-| Firestore 2.0 Rules Dry-Run | ✅ **Compiled** | Not deployed to production |
+| Firestore 2.0 Rules & Indexes | ✅ **Deployed live** | Released to `collegebustracker-521ce` (rules + composite indexes) |
 | Firestore Rules Emulator Suite | ✅ **7 / 7 passing** | Verified live against Firestore Emulator v1.23.0 (`rules-tests/firestore.rules.test.js`) |
 
 ---

@@ -19,7 +19,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,33 +39,38 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import com.example.collegebustracker.attendance.QrAttendanceRepository
+import com.example.collegebustracker.attendance.QrScannerScreen
 import com.example.collegebustracker.data.Collections
-import com.example.collegebustracker.data.DEFAULT_ROUTE_STOPS
 import com.example.collegebustracker.data.OVERSPEED_LIMIT_KMH
 import com.example.collegebustracker.data.StudentAssignment
 import com.example.collegebustracker.data.StudentResponseItem
 import com.example.collegebustracker.data.TRIP_STATUS_OPTIONS
 import com.example.collegebustracker.data.UserSession
-import com.example.collegebustracker.data.buildStudentQrPayload
 import com.example.collegebustracker.data.extractTimestampMillis
 import com.example.collegebustracker.data.findBusDocumentAndUpdate
 import com.example.collegebustracker.data.formatRelativeTime
 import com.example.collegebustracker.data.friendlyFirestoreError
-import com.example.collegebustracker.data.isLocationStale
 import com.example.collegebustracker.data.isOverspeed
 import com.example.collegebustracker.data.mergeStudentResponses
-import com.example.collegebustracker.data.parseStudentQrPayload
 import com.example.collegebustracker.data.tripStatusDisplay
+import com.example.collegebustracker.data.repository.AttendanceRepository
+import com.example.collegebustracker.data.repository.BusRepository
+import com.example.collegebustracker.domain.RouteStop
+import com.example.collegebustracker.domain.TripInfo
+import com.example.collegebustracker.location.LocationFreshness
 import com.example.collegebustracker.location.LocationTrackingService
+import com.example.collegebustracker.ui.components.ActionRowCard
 import com.example.collegebustracker.ui.components.AppColors
-import com.example.collegebustracker.ui.components.BackToDashboardButton
-import com.example.collegebustracker.ui.components.DashboardButton
-import com.example.collegebustracker.ui.components.GradientScreenContainer
+import com.example.collegebustracker.ui.components.AppScreenContainer
+import com.example.collegebustracker.ui.components.EmptyStateCard
+import com.example.collegebustracker.ui.components.FeedbackBanner
 import com.example.collegebustracker.ui.components.InfoCard
+import com.example.collegebustracker.ui.components.LoadingCard
 import com.example.collegebustracker.ui.components.PrimaryActionButton
+import com.example.collegebustracker.ui.components.SectionHeader
 import com.example.collegebustracker.ui.components.StatusPill
 import com.example.collegebustracker.ui.components.SummaryStatCard
-import com.example.collegebustracker.ui.components.TopBarWithLogout
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 
@@ -74,10 +78,12 @@ private enum class DriverScreen {
     HOME,
     LIVE_LOCATION,
     BOARDING,
+    QR_SCANNER,
     MESSAGES,
     ROUTE,
     TRIP_STATUS,
-    SOS
+    SOS,
+    PUBLISH_NOTICE
 }
 
 @Composable
@@ -85,97 +91,99 @@ fun DriverHomeScreen(
     session: UserSession,
     onLogout: () -> Unit
 ) {
-    val db = remember { FirebaseFirestore.getInstance() }
     val context = LocalContext.current
-
-    // Live state directly from Foreground Service — survives tab switches & backgrounding!
+    val busRepo = remember { BusRepository() }
+    val qrRepo = remember { QrAttendanceRepository() }
     val serviceState by LocationTrackingService.state.collectAsState()
 
     var currentScreen by remember { mutableStateOf(DriverScreen.HOME) }
-    var busNumber by remember { mutableStateOf(session.busNumber) }
-    var driverName by remember { mutableStateOf(session.fullName) }
+    var activeTrip by remember { mutableStateOf<TripInfo?>(null) }
     var tripStatus by remember { mutableStateOf("READY") }
-    var busDocumentId by remember { mutableStateOf<String?>(null) }
-    var serverLat by remember { mutableStateOf<Double?>(null) }
-    var serverLng by remember { mutableStateOf<Double?>(null) }
-    var serverSpeedKmh by remember { mutableStateOf<Double?>(null) }
-    var serverLastUpdatedMs by remember { mutableStateOf<Long?>(null) }
-    var statusBannerError by remember { mutableStateOf<String?>(null) }
+    var driverLat by remember { mutableStateOf<Double?>(null) }
+    var driverLng by remember { mutableStateOf<Double?>(null) }
+    var driverSpeed by remember { mutableStateOf<Double?>(null) }
+    var driverUpdatedMs by remember { mutableStateOf<Long?>(null) }
+    var tripFeedback by remember { mutableStateOf("") }
+    var tripError by remember { mutableStateOf(false) }
+    var showEndTripConfirm by remember { mutableStateOf(false) }
 
     DisposableEffect(session.busNumber) {
-        val busListener = db.collection(Collections.BUSES)
-            .whereEqualTo("busNumber", session.busNumber)
-            .limit(1)
-            .addSnapshotListener { documents, error ->
-                if (error != null) {
-                    statusBannerError = friendlyFirestoreError(error, "Unable to read bus")
-                    return@addSnapshotListener
+        val busListener = busRepo.observeBus(
+            busNumber = session.busNumber,
+            onResult = { info ->
+                if (info != null) {
+                    tripStatus = info.driverStatus
+                    driverLat = info.latitude
+                    driverLng = info.longitude
+                    driverSpeed = info.speedKmh
+                    driverUpdatedMs = info.locationUpdatedAtMs
                 }
-                statusBannerError = null
-                if (documents != null && !documents.isEmpty) {
-                    val bus = documents.documents[0]
-                    busDocumentId = bus.id
-                    busNumber = bus.getString("busNumber") ?: session.busNumber
-                    driverName = bus.getString("driverName") ?: session.fullName
-                    bus.getString("driverStatus")?.takeIf { it.isNotBlank() }?.let { tripStatus = it }
-                    bus.getDouble("latitude")?.let { serverLat = it }
-                    bus.getDouble("longitude")?.let { serverLng = it }
-                    bus.getDouble("speedKmh")?.let { serverSpeedKmh = it }
-                    extractTimestampMillis(bus.get("locationUpdatedAt"))?.let { serverLastUpdatedMs = it }
-                }
-            }
-
-        val statusListener = db.collection(Collections.DRIVER_STATUS)
-            .document(session.busNumber)
-            .addSnapshotListener { doc, _ ->
-                if (doc != null && doc.exists()) {
-                    doc.getString("status")?.takeIf { it.isNotBlank() }?.let { tripStatus = it }
-                }
-            }
-
+            },
+            onError = { }
+        )
+        val tripListener = busRepo.observeActiveTrip(
+            busNumber = session.busNumber,
+            onResult = { activeTrip = it },
+            onError = { }
+        )
         onDispose {
             busListener.remove()
-            statusListener.remove()
+            tripListener.remove()
         }
     }
 
-    val isTracking = serviceState.isTracking && serviceState.busNumber == busNumber
-    val displayLat = if (isTracking && serviceState.latitude != null) serviceState.latitude else serverLat
-    val displayLng = if (isTracking && serviceState.longitude != null) serviceState.longitude else serverLng
-    val displaySpeed = if (isTracking && serviceState.speedKmh != null) serviceState.speedKmh else serverSpeedKmh
-    val displayUpdatedMs = if (isTracking && serviceState.lastUpdatedMs != null) serviceState.lastUpdatedMs else serverLastUpdatedMs
+    val isTracking = serviceState.isTracking
+    val displayLat = if (isTracking && serviceState.latitude != null) serviceState.latitude else driverLat
+    val displayLng = if (isTracking && serviceState.longitude != null) serviceState.longitude else driverLng
+    val displaySpeed = if (isTracking && serviceState.speedKmh != null) serviceState.speedKmh else driverSpeed
+    val displayUpdatedMs = if (isTracking && serviceState.lastUpdatedMs != null) serviceState.lastUpdatedMs else driverUpdatedMs
     val overspeed = isOverspeed(displaySpeed)
 
     val handleLogout: () -> Unit = {
-        if (serviceState.isTracking) {
-            LocationTrackingService.stop(context)
-        }
+        if (serviceState.isTracking) LocationTrackingService.stop(context)
         onLogout()
     }
 
     when (currentScreen) {
         DriverScreen.LIVE_LOCATION -> {
             DriverLiveLocationScreen(
-                busNumber = busNumber,
+                busNumber = session.busNumber,
                 isTracking = isTracking,
                 latitude = displayLat,
                 longitude = displayLng,
                 speedKmh = displaySpeed,
-                accuracyMeters = if (isTracking) serviceState.accuracyMeters else null,
+                accuracyMeters = serviceState.accuracyMeters,
+                rejectedFixes = serviceState.rejectedFixesCount,
+                freshness = serviceState.freshness,
                 lastUpdatedMs = displayUpdatedMs,
-                locationStatus = if (isTracking) serviceState.statusMessage else (statusBannerError ?: serviceState.statusMessage),
-                onStartTracking = {
-                    LocationTrackingService.start(context, busNumber, busDocumentId)
-                },
-                onStopTracking = {
-                    LocationTrackingService.stop(context)
-                },
+                statusMessage = serviceState.statusMessage,
+                onStart = { LocationTrackingService.start(context) },
+                onStop = { LocationTrackingService.stop(context) },
                 onBack = { currentScreen = DriverScreen.HOME }
             )
             return
         }
         DriverScreen.BOARDING -> {
-            StudentBoardingScreen(session = session, onBack = { currentScreen = DriverScreen.HOME })
+            StudentBoardingScreen(
+                session = session,
+                onOpenScanner = { currentScreen = DriverScreen.QR_SCANNER },
+                onBack = { currentScreen = DriverScreen.HOME }
+            )
+            return
+        }
+        DriverScreen.QR_SCANNER -> {
+            AppScreenContainer(
+                title = "Camera QR Scanner",
+                subtitle = "Backend-verified boarding redemption",
+                onBack = { currentScreen = DriverScreen.BOARDING }
+            ) {
+                QrScannerScreen(
+                    busNumber = session.busNumber,
+                    activeTripId = activeTrip?.tripId,
+                    onBack = { currentScreen = DriverScreen.BOARDING },
+                    onVerified = { _, _ -> }
+                )
+            }
             return
         }
         DriverScreen.MESSAGES -> {
@@ -187,288 +195,258 @@ fun DriverHomeScreen(
             return
         }
         DriverScreen.TRIP_STATUS -> {
-            DriverStatusScreen(
-                session = session,
-                currentStatusFromParent = tripStatus,
-                onStatusUpdated = { tripStatus = it },
-                onBack = { currentScreen = DriverScreen.HOME }
-            )
+            DriverStatusScreen(session = session, initialStatus = tripStatus, onBack = { currentScreen = DriverScreen.HOME })
             return
         }
         DriverScreen.SOS -> {
-            DriverSosScreen(
-                session = session,
-                latestLat = displayLat,
-                latestLng = displayLng,
-                onBack = { currentScreen = DriverScreen.HOME }
-            )
+            DriverSosScreen(session = session, latestLat = displayLat, latestLng = displayLng, onBack = { currentScreen = DriverScreen.HOME })
+            return
+        }
+        DriverScreen.PUBLISH_NOTICE -> {
+            PublishNoticeScreen(session = session, onBack = { currentScreen = DriverScreen.HOME })
             return
         }
         DriverScreen.HOME -> Unit
     }
 
+    if (showEndTripConfirm && activeTrip != null) {
+        AlertDialog(
+            onDismissRequest = { showEndTripConfirm = false },
+            title = { Text("End Active Trip?") },
+            text = { Text("This marks the trip COMPLETED and stops live GPS sharing.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = activeTrip!!.tripId
+                    showEndTripConfirm = false
+                    qrRepo.endTrip(
+                        tripId = id,
+                        onSuccess = {
+                            LocationTrackingService.stop(context)
+                            tripError = false
+                            tripFeedback = "Trip ended successfully."
+                        },
+                        onError = { err ->
+                            tripError = true
+                            tripFeedback = err
+                        }
+                    )
+                }) { Text("End Trip", color = AppColors.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEndTripConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     val statusOption = tripStatusDisplay(tripStatus)
 
-    GradientScreenContainer(
-        colors = listOf(AppColors.Navy, AppColors.Blue, AppColors.LightBlue)
+    AppScreenContainer(
+        title = "Driver Console",
+        subtitle = "Welcome, ${session.fullName}",
+        badge = "DRIVER • ${session.busNumber}",
+        onLogout = handleLogout
     ) {
-        TopBarWithLogout(
-            badge = "🚌 DRIVER • $busNumber",
-            onLogout = handleLogout
-        )
-
-        Spacer(modifier = Modifier.height(18.dp))
-
-        Text(
-            text = "Driver Dashboard",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "Welcome, $driverName 👋",
-            style = MaterialTheme.typography.titleSmall,
-            color = Color.White.copy(alpha = 0.92f)
-        )
-
-        if (!session.hasBusNumberInProfile) {
-            Spacer(modifier = Modifier.height(12.dp))
-            InfoCard(containerColor = AppColors.AmberLight) {
-                Text(
-                    text = "⚠️ Your Firestore users/{uid} profile is missing busNumber. Add busNumber = \"$busNumber\" in Firebase Console to avoid permission errors.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppColors.Amber,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        InfoCard(containerColor = if (overspeed) AppColors.RedLight else Color.White) {
+        InfoCard(containerColor = if (overspeed) AppColors.RedLight else MaterialTheme.colorScheme.surface) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    Text(session.busNumber, style = MaterialTheme.typography.titleLarge)
                     Text(
-                        text = "🚌 $busNumber",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = AppColors.Navy
-                    )
-                    Text(
-                        text = "${statusOption.icon} ${statusOption.label}",
+                        "${statusOption.label}${if (activeTrip != null) " • Active Trip" else ""}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.DarkGray
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (isTracking && displaySpeed != null) {
                         Text(
-                            text = if (overspeed) "⚠️ Overspeed: ${displaySpeed.toInt()} km/h" else "Speed: ${displaySpeed.toInt()} km/h",
+                            text = if (overspeed) "Speed alert: ${displaySpeed.toInt()} km/h" else "Speed: ${displaySpeed.toInt()} km/h",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (overspeed) AppColors.Red else AppColors.Green,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.Medium
                         )
                     }
                 }
                 StatusPill(
-                    text = if (isTracking) "● GPS ON" else "GPS OFF",
-                    backgroundColor = if (isTracking) AppColors.GreenLight else Color(0xFFECEFF1),
-                    contentColor = if (isTracking) AppColors.Green else Color(0xFF546E7A)
+                    text = if (isTracking) "GPS ON" else "GPS OFF",
+                    backgroundColor = if (isTracking) AppColors.GreenLight else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (isTracking) AppColors.Green else MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (activeTrip == null) {
+                    Button(
+                        onClick = {
+                            qrRepo.startTrip(
+                                busNumber = session.busNumber,
+                                onSuccess = {
+                                    tripError = false
+                                    tripFeedback = "Trip started via secure backend."
+                                },
+                                onError = { err ->
+                                    tripError = true
+                                    tripFeedback = err
+                                }
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("Start Trip") }
+                } else {
+                    Button(
+                        onClick = { showEndTripConfirm = true },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = AppColors.Red),
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("End Trip", color = Color.White) }
+                }
+                OutlinedButton(
+                    onClick = { currentScreen = DriverScreen.LIVE_LOCATION },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text(if (isTracking) "GPS Status" else "Start GPS") }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        if (tripFeedback.isNotBlank()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            FeedbackBanner(tripFeedback, tripError)
+        }
 
-        DashboardButton(
-            icon = "📍",
-            title = "Live Location",
-            subtitle = if (isTracking) "Background GPS ACTIVE • tap to view speed/coords" else "Share GPS with background foreground service",
-            color = if (isTracking) AppColors.Green else AppColors.Teal,
+        SectionHeader("Operations")
+        ActionRowCard(
+            title = "Live Location & Safety",
+            subtitle = if (isTracking) "Foreground GPS active" else "Share bus GPS securely",
+            tag = if (isTracking) "LIVE" else null,
+            accentColor = if (isTracking) AppColors.Green else AppColors.Blue,
             onClick = { currentScreen = DriverScreen.LIVE_LOCATION }
         )
-        Spacer(modifier = Modifier.height(12.dp))
-
-        DashboardButton(
-            icon = "👥",
+        Spacer(modifier = Modifier.height(10.dp))
+        ActionRowCard(
             title = "Student Boarding",
-            subtitle = "Grouped by stop • Search, filter & QR verify",
-            color = AppColors.Purple,
+            subtitle = "Stop-grouped roster, search, filters & QR scanner",
+            accentColor = AppColors.Purple,
             onClick = { currentScreen = DriverScreen.BOARDING }
         )
-        Spacer(modifier = Modifier.height(12.dp))
-
-        DashboardButton(
-            icon = "💬",
-            title = "Student Messages",
-            subtitle = "View all assigned students' responses",
-            color = AppColors.Orange,
+        Spacer(modifier = Modifier.height(10.dp))
+        ActionRowCard(
+            title = "Camera QR Scanner",
+            subtitle = "Scan backend-issued temporary student passes",
+            accentColor = AppColors.Teal,
+            onClick = { currentScreen = DriverScreen.QR_SCANNER }
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        ActionRowCard(
+            title = "Student Responses",
+            subtitle = "All assigned students' Coming / Not Coming status",
+            accentColor = AppColors.Amber,
             onClick = { currentScreen = DriverScreen.MESSAGES }
         )
-        Spacer(modifier = Modifier.height(12.dp))
 
-        DashboardButton(
-            icon = "🗺️",
-            title = "Route & Stops",
-            subtitle = "View today's pickup points",
-            color = AppColors.Indigo,
-            onClick = { currentScreen = DriverScreen.ROUTE }
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-
-        DashboardButton(
-            icon = "📢",
+        SectionHeader("Trip Controls & Safety")
+        ActionRowCard(
             title = "Update Trip Status",
-            subtitle = "Tell students & admin what's happening",
-            color = Color(0xFF00838F),
+            subtitle = statusOption.label,
+            accentColor = AppColors.Teal,
             onClick = { currentScreen = DriverScreen.TRIP_STATUS }
         )
-        Spacer(modifier = Modifier.height(12.dp))
-
-        DashboardButton(
-            icon = "⚠️",
-            title = "SOS / Emergency",
-            subtitle = "Send emergency alert to College Admin",
-            color = AppColors.Red,
-            onClick = { currentScreen = DriverScreen.SOS }
+        Spacer(modifier = Modifier.height(10.dp))
+        ActionRowCard(
+            title = "Route & Stops",
+            subtitle = "View published pickup stops",
+            accentColor = AppColors.Navy,
+            onClick = { currentScreen = DriverScreen.ROUTE }
         )
-
-        Spacer(modifier = Modifier.height(22.dp))
-        Text(
-            text = "Safe Driving • Safe Students",
-            style = MaterialTheme.typography.bodySmall,
-            color = Color(0xFF37474F)
+        Spacer(modifier = Modifier.height(10.dp))
+        ActionRowCard(
+            title = "Publish Bus Notice",
+            subtitle = "Send a public delay/info notice to students",
+            accentColor = AppColors.Blue,
+            onClick = { currentScreen = DriverScreen.PUBLISH_NOTICE }
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        ActionRowCard(
+            title = "SOS / Emergency",
+            subtitle = "Alert Admin privately (never shared with students)",
+            accentColor = AppColors.Red,
+            onClick = { currentScreen = DriverScreen.SOS }
         )
     }
 }
 
 @Composable
-fun DriverLiveLocationScreen(
+private fun DriverLiveLocationScreen(
     busNumber: String,
     isTracking: Boolean,
     latitude: Double?,
     longitude: Double?,
     speedKmh: Double?,
     accuracyMeters: Float?,
+    rejectedFixes: Int,
+    freshness: LocationFreshness,
     lastUpdatedMs: Long?,
-    locationStatus: String,
-    onStartTracking: () -> Unit,
-    onStopTracking: () -> Unit,
+    statusMessage: String,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    var permissionMessage by remember { mutableStateOf<String?>(null) }
+    var permError by remember { mutableStateOf("") }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val locGranted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (locGranted) {
-            permissionMessage = null
-            onStartTracking()
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val ok = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (ok) {
+            permError = ""
+            onStart()
         } else {
-            permissionMessage = "Location permission is required to share bus GPS."
+            permError = "Location permission denied. Enable it in device settings to share bus GPS."
         }
     }
 
-    val stale = isLocationStale(lastUpdatedMs)
     val overspeed = isOverspeed(speedKmh)
 
-    GradientScreenContainer(
-        colors = listOf(AppColors.TealDark, AppColors.Teal, AppColors.TealLight)
+    AppScreenContainer(
+        title = "Live Location",
+        subtitle = "$busNumber • Verified foreground service",
+        onBack = onBack
     ) {
-        Text(
-            text = "📍 Live Bus Location",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "$busNumber • Background Foreground Service",
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color.White.copy(alpha = 0.9f)
-        )
-
-        Spacer(modifier = Modifier.height(22.dp))
-
-        InfoCard(
-            containerColor = when {
-                overspeed -> AppColors.RedLight
-                isTracking -> AppColors.GreenLight
-                else -> Color.White
-            }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = permissionMessage ?: locationStatus,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = when {
-                        overspeed -> AppColors.Red
-                        isTracking -> AppColors.Green
-                        else -> AppColors.TealDark
-                    },
-                    modifier = Modifier.weight(1f)
-                )
+        InfoCard {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(statusMessage, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 StatusPill(
-                    text = if (isTracking && !stale) "LIVE" else if (isTracking) "WAITING GPS" else "OFF",
-                    backgroundColor = if (isTracking) AppColors.Green else Color(0xFFECEFF1),
-                    contentColor = if (isTracking) Color.White else AppColors.Slate
+                    text = freshness.name,
+                    backgroundColor = if (freshness == LocationFreshness.FRESH) AppColors.GreenLight else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (freshness == LocationFreshness.FRESH) AppColors.Green else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Latitude: ${latitude?.let { "%.6f".format(it) } ?: "Not available"}",
-                color = Color.DarkGray
+                "Lat: ${latitude?.let { "%.5f".format(it) } ?: "—"}  •  Lng: ${longitude?.let { "%.5f".format(it) } ?: "—"}",
+                style = MaterialTheme.typography.bodyMedium
             )
             Text(
-                text = "Longitude: ${longitude?.let { "%.6f".format(it) } ?: "Not available"}",
-                color = Color.DarkGray
-            )
-            if (accuracyMeters != null) {
-                Text(
-                    text = "Accuracy: ±${"%.0f".format(accuracyMeters)}m",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray
-                )
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Last updated: ${formatRelativeTime(lastUpdatedMs)}",
+                "Accuracy: ${accuracyMeters?.let { "±${it.toInt()}m" } ?: "—"}  •  Filtered fixes: $rejectedFixes",
                 style = MaterialTheme.typography.bodySmall,
-                color = if (stale) AppColors.Amber else AppColors.Green
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                "Last updated: ${formatRelativeTime(lastUpdatedMs)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
-
-        InfoCard(containerColor = if (overspeed) AppColors.RedLight else Color.White) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+        Spacer(modifier = Modifier.height(12.dp))
+        InfoCard(containerColor = if (overspeed) AppColors.RedLight else MaterialTheme.colorScheme.surface) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column {
-                    Text(
-                        text = "Safety Speed Monitor",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = AppColors.Navy
-                    )
-                    Text(
-                        text = "Campus limit: ${OVERSPEED_LIMIT_KMH.toInt()} km/h",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.Gray
-                    )
+                    Text("Speed Monitor", style = MaterialTheme.typography.titleSmall)
+                    Text("Limit: ${OVERSPEED_LIMIT_KMH.toInt()} km/h", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 StatusPill(
                     text = "${speedKmh?.toInt() ?: 0} km/h",
@@ -476,259 +454,183 @@ fun DriverLiveLocationScreen(
                     contentColor = if (overspeed) Color.White else AppColors.Navy
                 )
             }
-            if (overspeed) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "⚠️ Slow down — speed exceeds safe campus threshold.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppColors.Red,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(12.dp))
+        FeedbackBanner(permError, isError = true)
+        Spacer(modifier = Modifier.height(12.dp))
 
         PrimaryActionButton(
-            text = if (isTracking) "⏹ Stop Live Tracking" else "▶ Start Live Tracking",
-            color = if (isTracking) AppColors.Red else AppColors.TealDark,
+            text = if (isTracking) "Stop Location Sharing" else "Start Location Sharing",
+            color = if (isTracking) AppColors.Red else MaterialTheme.colorScheme.primary,
             onClick = {
                 if (isTracking) {
-                    onStopTracking()
+                    onStop()
                 } else {
                     val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
                     val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
                     if (fine != PackageManager.PERMISSION_GRANTED && coarse != PackageManager.PERMISSION_GRANTED) {
-                        val needed = mutableListOf(
-                            Manifest.permission.ACCESS_FINE_LOCATION,
-                            Manifest.permission.ACCESS_COARSE_LOCATION
-                        )
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            needed.add(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        permissionLauncher.launch(needed.toTypedArray())
+                        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                        launcher.launch(perms.toTypedArray())
                     } else {
-                        onStartTracking()
+                        onStart()
                     }
                 }
             }
         )
-
-        Spacer(modifier = Modifier.height(10.dp))
-        Text(
-            text = if (isTracking) {
-                "Runs as an Android foreground service with a persistent notification—stays ON even if you switch tabs or minimize the app."
-            } else {
-                "Starts a persistent notification and syncs GPS + speed to Firestore every 4–8 seconds."
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = Color(0xFF004D40)
-        )
-
-        Spacer(modifier = Modifier.height(24.dp))
-        BackToDashboardButton(color = AppColors.Slate, onClick = onBack)
     }
 }
 
 @Composable
-fun DriverRouteScreen(
-    session: UserSession,
-    onBack: () -> Unit
-) {
-    var stops by remember { mutableStateOf(DEFAULT_ROUTE_STOPS) }
-    var routeName by remember { mutableStateOf("Today's Route") }
+private fun DriverRouteScreen(session: UserSession, onBack: () -> Unit) {
+    val busRepo = remember { BusRepository() }
+    var routeName by remember { mutableStateOf("Assigned Route") }
+    var stops by remember { mutableStateOf<List<RouteStop>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
 
     DisposableEffect(session.busNumber) {
-        val listener = FirebaseFirestore.getInstance()
-            .collection(Collections.ROUTES)
-            .document(session.busNumber)
-            .addSnapshotListener { doc, _ ->
-                if (doc != null && doc.exists()) {
-                    routeName = doc.getString("routeName") ?: "Today's Route"
-                    val firestoreStops = (doc.get("stops") as? List<*>)
-                        ?.mapNotNull { it as? String }
-                        ?.filter { it.isNotBlank() }
-                    if (!firestoreStops.isNullOrEmpty()) {
-                        stops = firestoreStops
-                    }
-                }
-            }
+        val listener = busRepo.observeRoute(
+            busNumber = session.busNumber,
+            onResult = { name, list -> loading = false; routeName = name; stops = list },
+            onError = { loading = false }
+        )
         onDispose { listener.remove() }
     }
 
-    GradientScreenContainer(
-        colors = listOf(AppColors.IndigoDark, AppColors.Indigo, AppColors.IndigoLight)
-    ) {
-        Text(
-            text = "🗺️ Route & Stops",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "${session.busNumber} • $routeName",
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color.White.copy(alpha = 0.9f)
-        )
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        stops.forEachIndexed { index, stop ->
-            DashboardButton(
-                icon = when {
-                    index == 0 -> "🚌"
-                    index == stops.lastIndex -> "🏫"
-                    else -> "📍"
-                },
-                title = "Stop ${index + 1}",
-                subtitle = stop,
-                color = if (index == 0) AppColors.IndigoDark else AppColors.Indigo,
-                onClick = { },
-                showArrow = false
-            )
-            if (index < stops.lastIndex) {
+    AppScreenContainer(title = "Route & Stops", subtitle = "${session.busNumber} • $routeName", onBack = onBack) {
+        when {
+            loading -> LoadingCard("Loading route...")
+            stops.isEmpty() -> EmptyStateCard("No route published", "Admin has not published stops for ${session.busNumber} yet.")
+            else -> stops.forEach { stop ->
+                InfoCard {
+                    Text("Stop ${stop.order}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(stop.name, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        if (stop.hasValidCoordinates) "Lat ${"%.5f".format(stop.latitude)}, Lng ${"%.5f".format(stop.longitude)}" else "No coordinates set",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Spacer(modifier = Modifier.height(10.dp))
             }
         }
-
-        Spacer(modifier = Modifier.height(24.dp))
-        BackToDashboardButton(color = AppColors.IndigoDark, onClick = onBack)
     }
 }
 
 @Composable
-fun DriverStatusScreen(
-    session: UserSession,
-    currentStatusFromParent: String,
-    onStatusUpdated: (String) -> Unit,
-    onBack: () -> Unit
-) {
+private fun DriverStatusScreen(session: UserSession, initialStatus: String, onBack: () -> Unit) {
     val db = remember { FirebaseFirestore.getInstance() }
-    var currentStatus by remember(currentStatusFromParent) { mutableStateOf(currentStatusFromParent) }
+    var currentStatus by remember(initialStatus) { mutableStateOf(initialStatus) }
     var feedback by remember { mutableStateOf("") }
     var isError by remember { mutableStateOf(false) }
-    var isSaving by remember { mutableStateOf(false) }
 
     DisposableEffect(session.busNumber) {
-        val listener = db.collection(Collections.DRIVER_STATUS)
-            .document(session.busNumber)
+        val listener = db.collection(Collections.DRIVER_STATUS).document(session.busNumber)
             .addSnapshotListener { doc, error ->
                 if (error != null) {
                     isError = true
                     feedback = friendlyFirestoreError(error, "Unable to read trip status")
                     return@addSnapshotListener
                 }
-                if (doc != null && doc.exists()) {
-                    val serverStatus = doc.getString("status")
-                    if (!serverStatus.isNullOrBlank()) {
-                        currentStatus = serverStatus
-                        onStatusUpdated(serverStatus)
-                    }
-                }
+                doc?.getString("status")?.takeIf { it.isNotBlank() }?.let { currentStatus = it }
             }
         onDispose { listener.remove() }
     }
 
-    GradientScreenContainer(
-        colors = listOf(Color(0xFF006064), Color(0xFF00838F), Color(0xFFE0F7FA))
-    ) {
-        Text(
-            text = "📢 Update Trip Status",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        val currentOption = tripStatusDisplay(currentStatus)
-        Text(
-            text = "Current: ${currentOption.icon} ${currentOption.label}",
-            style = MaterialTheme.typography.titleSmall,
-            color = Color.White.copy(alpha = 0.92f)
-        )
-
-        if (feedback.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(12.dp))
-            InfoCard(containerColor = if (isError) AppColors.RedLight else AppColors.GreenLight) {
-                Text(
-                    text = feedback,
-                    color = if (isError) AppColors.Red else AppColors.Green,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(20.dp))
-
+    AppScreenContainer(title = "Update Trip Status", subtitle = "Visible to assigned students & admin", onBack = onBack) {
+        FeedbackBanner(feedback, isError)
+        Spacer(modifier = Modifier.height(10.dp))
         TRIP_STATUS_OPTIONS.forEach { option ->
             val selected = option.code == currentStatus
-            DashboardButton(
-                icon = option.icon,
-                title = if (selected) "${option.label} (Active)" else option.label,
+            ActionRowCard(
+                title = option.label,
                 subtitle = option.description,
-                color = if (selected) AppColors.TealDark else Color(0xFF00838F),
-                showArrow = !selected,
+                tag = if (selected) "ACTIVE" else null,
+                accentColor = if (selected) AppColors.Green else MaterialTheme.colorScheme.primary,
                 onClick = {
-                    if (isSaving) return@DashboardButton
-                    isSaving = true
-                    isError = false
-                    feedback = "Saving ${option.label}..."
-                    val now = System.currentTimeMillis()
-                    db.collection(Collections.DRIVER_STATUS)
-                        .document(session.busNumber)
+                    db.collection(Collections.DRIVER_STATUS).document(session.busNumber)
                         .set(
                             mapOf(
                                 "busNumber" to session.busNumber,
                                 "status" to option.code,
-                                "updatedAt" to now
+                                "updatedAt" to FieldValue.serverTimestamp()
                             )
                         )
                         .addOnSuccessListener {
                             currentStatus = option.code
-                            onStatusUpdated(option.code)
-                            findBusDocumentAndUpdate(
-                                db = db,
-                                busNumber = session.busNumber,
-                                updates = mapOf("driverStatus" to option.code),
-                                onComplete = { ok, err ->
-                                    isSaving = false
-                                    if (ok) {
-                                        isError = false
-                                        feedback = "Saved: ${option.label} ✓"
-                                    } else {
-                                        isError = true
-                                        feedback = friendlyFirestoreError(err, "Status saved, but bus doc update failed")
-                                    }
-                                }
-                            )
+                            findBusDocumentAndUpdate(db, session.busNumber, mapOf("driverStatus" to option.code)) { ok, err ->
+                                isError = !ok
+                                feedback = if (ok) "Status updated to ${option.label}." else friendlyFirestoreError(err, "Bus sync failed")
+                            }
                         }
                         .addOnFailureListener { err ->
-                            isSaving = false
                             isError = true
-                            feedback = friendlyFirestoreError(err, "Failed to update trip status")
+                            feedback = friendlyFirestoreError(err, "Unable to update status")
                         }
                 }
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
         }
-
-        Spacer(modifier = Modifier.height(12.dp))
-        BackToDashboardButton(color = Color(0xFF006064), onClick = onBack)
     }
 }
 
 @Composable
-fun DriverSosScreen(
-    session: UserSession,
-    latestLat: Double?,
-    latestLng: Double?,
-    onBack: () -> Unit
-) {
+private fun PublishNoticeScreen(session: UserSession, onBack: () -> Unit) {
+    val busRepo = remember { BusRepository() }
+    var severity by remember { mutableStateOf("INFO") }
+    var message by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf("") }
+    var isError by remember { mutableStateOf(false) }
+
+    AppScreenContainer(title = "Publish Bus Notice", subtitle = "Non-sensitive update for students on ${session.busNumber}", onBack = onBack) {
+        InfoCard {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("INFO", "WARNING", "ALERT").forEach { sev ->
+                    FilterChip(selected = severity == sev, onClick = { severity = sev }, label = { Text(sev) })
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedTextField(
+                value = message,
+                onValueChange = { message = it },
+                label = { Text("Notice (no private/medical details)") },
+                minLines = 3,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            PrimaryActionButton("Publish Notice") {
+                if (message.trim().length < 5) {
+                    isError = true
+                    feedback = "Enter a brief notice message."
+                    return@PrimaryActionButton
+                }
+                busRepo.publishBusNotice(
+                    busNumber = session.busNumber,
+                    severity = severity,
+                    message = message,
+                    onSuccess = {
+                        isError = false
+                        message = ""
+                        feedback = "Notice published to students."
+                    },
+                    onError = { err ->
+                        isError = true
+                        feedback = friendlyFirestoreError(err, "Unable to publish notice")
+                    }
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        FeedbackBanner(feedback, isError)
+    }
+}
+
+@Composable
+private fun DriverSosScreen(session: UserSession, latestLat: Double?, latestLng: Double?, onBack: () -> Unit) {
     val db = remember { FirebaseFirestore.getInstance() }
     val context = LocalContext.current
     val alertTypes = listOf("Breakdown", "Medical", "Traffic / Delay", "Safety")
-
     var selectedType by remember { mutableStateOf("Breakdown") }
     var sosMessage by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf("") }
@@ -738,699 +640,268 @@ fun DriverSosScreen(
     if (showCallConfirm) {
         AlertDialog(
             onDismissRequest = { showCallConfirm = false },
-            title = { Text("Dial Emergency Services?") },
-            text = { Text("This opens your phone dialer with 112. For college demos, do not place a real emergency call.") },
+            title = { Text("Open Emergency Dialer?") },
+            text = { Text("Opens 112 in your phone dialer. Do not place real emergency calls during testing.") },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        showCallConfirm = false
-                        val intent = Intent(Intent.ACTION_DIAL, "tel:112".toUri())
-                        context.startActivity(intent)
-                    }
-                ) {
-                    Text("Open Dialer", color = AppColors.Red)
-                }
+                TextButton(onClick = {
+                    showCallConfirm = false
+                    context.startActivity(Intent(Intent.ACTION_DIAL, "tel:112".toUri()))
+                }) { Text("Open Dialer", color = AppColors.Red) }
             },
-            dismissButton = {
-                TextButton(onClick = { showCallConfirm = false }) {
-                    Text("Cancel")
-                }
-            }
+            dismissButton = { TextButton(onClick = { showCallConfirm = false }) { Text("Cancel") } }
         )
     }
 
-    GradientScreenContainer(
-        colors = listOf(AppColors.RedDark, AppColors.Red, AppColors.RedLight)
-    ) {
-        Text(
-            text = "⚠️ SOS / Emergency",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "Alert College Admin immediately",
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color.White.copy(alpha = 0.9f)
-        )
-
-        Spacer(modifier = Modifier.height(22.dp))
-
+    AppScreenContainer(title = "SOS Alert", subtitle = "Visible only to Transport Admin (private)", onBack = onBack) {
         InfoCard {
-            Text(
-                text = "Alert Type",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = AppColors.RedDark
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                alertTypes.forEach { type ->
-                    FilterChip(
-                        selected = selectedType == type,
-                        onClick = { selectedType = type },
-                        label = { Text(type) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AppColors.Red,
-                            selectedLabelColor = Color.White
-                        )
-                    )
-                }
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                alertTypes.forEach { t -> FilterChip(selected = selectedType == t, onClick = { selectedType = t }, label = { Text(t) }) }
             }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
+            Spacer(modifier = Modifier.height(12.dp))
             OutlinedTextField(
                 value = sosMessage,
-                onValueChange = {
-                    sosMessage = it
-                    if (feedback.isNotEmpty()) feedback = ""
-                },
-                modifier = Modifier.fillMaxWidth(),
+                onValueChange = { sosMessage = it },
                 label = { Text("Emergency details") },
-                placeholder = { Text("Example: Bus breakdown near Village Junction") },
                 minLines = 3,
-                shape = RoundedCornerShape(14.dp)
+                modifier = Modifier.fillMaxWidth()
             )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            PrimaryActionButton(
-                text = "🚨 SEND SOS TO COLLEGE",
-                color = AppColors.RedDark,
-                onClick = {
-                    if (sosMessage.trim().isEmpty()) {
-                        isError = true
-                        feedback = "Please describe the emergency before sending."
-                        return@PrimaryActionButton
-                    }
-                    val alertData = hashMapOf<String, Any>(
-                        "busNumber" to session.busNumber,
-                        "driverUid" to session.uid,
-                        "alertType" to selectedType,
-                        "message" to sosMessage.trim(),
-                        "status" to "ACTIVE",
-                        "createdAt" to System.currentTimeMillis()
-                    )
-                    latestLat?.let { alertData["latitude"] = it }
-                    latestLng?.let { alertData["longitude"] = it }
-
-                    db.collection(Collections.SOS_ALERTS)
-                        .add(alertData)
-                        .addOnSuccessListener {
-                            isError = false
-                            sosMessage = ""
-                            feedback = "SOS sent! College Admin & students have been notified."
-                        }
-                        .addOnFailureListener { err ->
-                            isError = true
-                            feedback = friendlyFirestoreError(err, "Failed to send SOS")
-                        }
+            Spacer(modifier = Modifier.height(12.dp))
+            PrimaryActionButton("Send Private SOS to Admin", color = AppColors.Red) {
+                if (sosMessage.trim().isEmpty()) {
+                    isError = true
+                    feedback = "Describe the emergency before sending."
+                    return@PrimaryActionButton
                 }
-            )
-        }
-
-        if (feedback.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(14.dp))
-            InfoCard(containerColor = if (isError) AppColors.RedLight else AppColors.GreenLight) {
-                Text(
-                    text = feedback,
-                    color = if (isError) AppColors.Red else AppColors.Green,
-                    fontWeight = FontWeight.Medium
+                val payload = hashMapOf<String, Any>(
+                    "busNumber" to session.busNumber,
+                    "driverUid" to session.uid,
+                    "alertType" to selectedType,
+                    "message" to sosMessage.trim(),
+                    "status" to "ACTIVE",
+                    "createdAt" to FieldValue.serverTimestamp()
                 )
+                latestLat?.let { payload["latitude"] = it }
+                latestLng?.let { payload["longitude"] = it }
+                db.collection(Collections.SOS_ALERTS).add(payload)
+                    .addOnSuccessListener {
+                        isError = false
+                        sosMessage = ""
+                        feedback = "Private SOS sent to Transport Admin."
+                    }
+                    .addOnFailureListener { err ->
+                        isError = true
+                        feedback = friendlyFirestoreError(err, "Failed to send SOS")
+                    }
             }
         }
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        PrimaryActionButton(
-            text = "📞 Call Emergency Services (112)",
-            color = Color(0xFFB71C1C),
-            onClick = { showCallConfirm = true }
-        )
-
-        Spacer(modifier = Modifier.height(22.dp))
-        BackToDashboardButton(color = AppColors.Slate, onClick = onBack)
+        Spacer(modifier = Modifier.height(10.dp))
+        FeedbackBanner(feedback, isError)
+        Spacer(modifier = Modifier.height(12.dp))
+        OutlinedButton(onClick = { showCallConfirm = true }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+            Text("Call Emergency Services (112)", color = AppColors.Red)
+        }
     }
 }
 
 @Composable
-fun DriverMessagesScreen(
-    session: UserSession,
-    onBack: () -> Unit
-) {
+private fun DriverMessagesScreen(session: UserSession, onBack: () -> Unit) {
+    val repo = remember { AttendanceRepository() }
     var assignments by remember { mutableStateOf<List<StudentAssignment>>(emptyList()) }
     var liveStatuses by remember { mutableStateOf<List<StudentResponseItem>>(emptyList()) }
-    var loadingAssignments by remember { mutableStateOf(true) }
+    var loading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(session.busNumber) {
-        val db = FirebaseFirestore.getInstance()
-        val assignmentListener = db.collection(Collections.STUDENT_ASSIGNMENTS)
-            .whereEqualTo("busNumber", session.busNumber)
-            .addSnapshotListener { snap, error ->
-                loadingAssignments = false
-                if (error != null) {
-                    errorMessage = friendlyFirestoreError(error, "Unable to load assigned students")
-                    return@addSnapshotListener
-                }
-                errorMessage = null
-                assignments = snap?.documents?.map { doc ->
-                    StudentAssignment(
-                        documentId = doc.id,
-                        studentId = doc.getString("studentId") ?: doc.id,
-                        studentName = doc.getString("studentName") ?: "Student",
-                        busNumber = doc.getString("busNumber") ?: session.busNumber,
-                        pickupStop = (doc.getString("pickupStop") ?: "").trim(),
-                        response = doc.getString("response") ?: "NO_RESPONSE",
-                        boardingStatus = doc.getString("boardingStatus") ?: "WAITING"
-                    )
-                } ?: emptyList()
-            }
-
-        val statusListener = db.collection(Collections.STUDENT_STATUS)
-            .whereEqualTo("busNumber", session.busNumber)
-            .addSnapshotListener { documents, error ->
-                if (error != null) return@addSnapshotListener
-                liveStatuses = documents?.documents?.map { doc ->
-                    StudentResponseItem(
-                        documentId = doc.id,
-                        studentName = doc.getString("studentName") ?: "Student",
-                        studentId = doc.getString("studentId") ?: doc.id.take(6),
-                        status = doc.getString("status") ?: "NO_RESPONSE",
-                        busNumber = doc.getString("busNumber") ?: session.busNumber,
-                        updatedAtMs = extractTimestampMillis(doc.get("updatedAt"))
-                    )
-                } ?: emptyList()
-            }
-
-        onDispose {
-            assignmentListener.remove()
-            statusListener.remove()
-        }
+        val l1 = repo.observeBusAssignments(
+            busNumber = session.busNumber,
+            onResult = { loading = false; errorMessage = null; assignments = it },
+            onError = { loading = false; errorMessage = friendlyFirestoreError(it, "Unable to load students") }
+        )
+        val l2 = repo.observeStudentResponses(
+            busNumber = session.busNumber,
+            onResult = { liveStatuses = it },
+            onError = { }
+        )
+        onDispose { l1.remove(); l2.remove() }
     }
 
-    val mergedResponses = remember(assignments, liveStatuses, session.busNumber) {
+    val merged = remember(assignments, liveStatuses, session.busNumber) {
         mergeStudentResponses(assignments, liveStatuses, session.busNumber)
     }
+    val coming = merged.count { it.status == "COMING" }
+    val notComing = merged.count { it.status == "NOT_COMING" }
 
-    val comingCount = mergedResponses.count { it.status == "COMING" }
-    val notComingCount = mergedResponses.count { it.status == "NOT_COMING" }
-    val waitingCount = mergedResponses.size - comingCount - notComingCount
-
-    GradientScreenContainer(
-        colors = listOf(AppColors.Navy, AppColors.Blue, AppColors.LightBlue)
-    ) {
-        Text(
-            text = "💬 Student Responses",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "${session.busNumber} • All Assigned Students",
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color.White.copy(alpha = 0.9f)
-        )
-
-        Spacer(modifier = Modifier.height(18.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SummaryStatCard("Total", mergedResponses.size.toString(), AppColors.Navy, Modifier.weight(1f))
-            SummaryStatCard("Coming", comingCount.toString(), AppColors.Green, Modifier.weight(1f))
-            SummaryStatCard("Not Coming", notComingCount.toString(), AppColors.Red, Modifier.weight(1f))
-            SummaryStatCard("No Reply", waitingCount.toString(), AppColors.Slate, Modifier.weight(1f))
+    AppScreenContainer(title = "Student Responses", subtitle = "${session.busNumber} • Assigned roster & live replies", onBack = onBack) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SummaryStatCard("Total", merged.size.toString(), AppColors.Navy, Modifier.weight(1f))
+            SummaryStatCard("Coming", coming.toString(), AppColors.Green, Modifier.weight(1f))
+            SummaryStatCard("Not Coming", notComing.toString(), AppColors.Red, Modifier.weight(1f))
+            SummaryStatCard("No Reply", (merged.size - coming - notComing).toString(), AppColors.Slate, Modifier.weight(1f))
         }
-
-        Spacer(modifier = Modifier.height(18.dp))
-
+        Spacer(modifier = Modifier.height(12.dp))
         when {
-            loadingAssignments -> InfoCard { Text("Loading responses...", color = Color.Gray) }
-            errorMessage != null -> InfoCard(containerColor = AppColors.RedLight) {
-                Text(errorMessage!!, color = AppColors.Red)
-            }
-            mergedResponses.isEmpty() -> InfoCard {
-                Text("No students assigned to ${session.busNumber}.", color = Color.Gray)
-            }
-            else -> {
-                mergedResponses.forEach { item ->
-                    val cardBg = when (item.status) {
-                        "COMING" -> AppColors.GreenLight
-                        "NOT_COMING" -> AppColors.RedLight
-                        else -> Color.White
-                    }
-                    val pillBg = when (item.status) {
-                        "COMING" -> AppColors.Green
-                        "NOT_COMING" -> AppColors.Red
-                        else -> Color(0xFFECEFF1)
-                    }
-                    val pillFg = when (item.status) {
-                        "COMING", "NOT_COMING" -> Color.White
-                        else -> AppColors.Slate
-                    }
-                    val label = when (item.status) {
-                        "COMING" -> "COMING"
-                        "NOT_COMING" -> "NOT COMING"
-                        else -> "NO RESPONSE"
-                    }
-                    InfoCard(containerColor = cardBg) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "👤 ${item.studentName}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = AppColors.Navy
-                                )
-                                val subtitleParts = buildList {
-                                    add("ID: ${item.studentId}")
-                                    if (item.pickupStop.isNotBlank()) add(item.pickupStop)
-                                    if (item.updatedAtMs != null) add(formatRelativeTime(item.updatedAtMs))
-                                }
-                                Text(
-                                    text = subtitleParts.joinToString(" • "),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.DarkGray
-                                )
-                            }
-                            StatusPill(
-                                text = label,
-                                backgroundColor = pillBg,
-                                contentColor = pillFg
+            loading -> LoadingCard("Loading student responses...")
+            errorMessage != null -> FeedbackBanner(errorMessage!!, isError = true)
+            merged.isEmpty() -> EmptyStateCard("No students assigned", "No students are assigned to ${session.busNumber}.")
+            else -> merged.forEach { item ->
+                val (bg, fg, label) = when (item.status) {
+                    "COMING" -> Triple(AppColors.GreenLight, AppColors.Green, "COMING")
+                    "NOT_COMING" -> Triple(AppColors.RedLight, AppColors.Red, "NOT COMING")
+                    else -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "NO REPLY")
+                }
+                InfoCard {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(item.studentName, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "${item.studentId}${if (item.pickupStop.isNotBlank()) " • ${item.pickupStop}" else ""}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        StatusPill(label, bg, fg)
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
                 }
+                Spacer(modifier = Modifier.height(10.dp))
             }
         }
-
-        Spacer(modifier = Modifier.height(20.dp))
-        BackToDashboardButton(color = AppColors.Navy, onClick = onBack)
     }
 }
 
 @Composable
-fun StudentBoardingScreen(
-    session: UserSession,
-    onBack: () -> Unit
-) {
+private fun StudentBoardingScreen(session: UserSession, onOpenScanner: () -> Unit, onBack: () -> Unit) {
     val db = remember { FirebaseFirestore.getInstance() }
+    val repo = remember { AttendanceRepository() }
     var students by remember { mutableStateOf<List<StudentAssignment>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var feedback by remember { mutableStateOf("") }
     var isError by remember { mutableStateOf(false) }
-
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedFilter by remember { mutableStateOf("ALL") }
-    var showQrVerifyDialog by remember { mutableStateOf(false) }
-    var qrInput by remember { mutableStateOf("") }
+    var search by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("ALL") }
 
     DisposableEffect(session.busNumber) {
-        val listener = db.collection(Collections.STUDENT_ASSIGNMENTS)
-            .whereEqualTo("busNumber", session.busNumber)
-            .addSnapshotListener { snapshot, error ->
-                loading = false
-                if (error != null) {
-                    isError = true
-                    feedback = friendlyFirestoreError(error, "Error loading students")
-                    return@addSnapshotListener
-                }
-                students = snapshot?.documents?.map { doc ->
-                    StudentAssignment(
-                        documentId = doc.id,
-                        studentId = doc.getString("studentId") ?: doc.id,
-                        studentName = doc.getString("studentName") ?: "Unknown Student",
-                        busNumber = doc.getString("busNumber") ?: session.busNumber,
-                        pickupStop = (doc.getString("pickupStop") ?: "Unknown Stop").trim().ifEmpty { "Unknown Stop" },
-                        response = doc.getString("response") ?: "NO RESPONSE",
-                        boardingStatus = doc.getString("boardingStatus") ?: "WAITING"
-                    )
-                }?.sortedWith(compareBy({ it.pickupStop }, { it.studentId })) ?: emptyList()
-            }
+        val listener = repo.observeBusAssignments(
+            busNumber = session.busNumber,
+            onResult = { loading = false; students = it },
+            onError = { loading = false; isError = true; feedback = friendlyFirestoreError(it, "Unable to load roster") }
+        )
         onDispose { listener.remove() }
     }
 
-    fun updateBoarding(student: StudentAssignment, newStatus: String) {
+    fun updateManual(student: StudentAssignment, status: String) {
         val batch = db.batch()
-        val assignmentRef = db.collection(Collections.STUDENT_ASSIGNMENTS).document(student.documentId)
-        val boardingRef = db.collection(Collections.STUDENT_BOARDING).document(student.studentId)
-
-        batch.update(assignmentRef, "boardingStatus", newStatus)
+        batch.update(db.collection(Collections.STUDENT_ASSIGNMENTS).document(student.documentId), "boardingStatus", status)
         batch.set(
-            boardingRef,
+            db.collection(Collections.STUDENT_BOARDING).document(student.studentId),
             hashMapOf(
                 "studentId" to student.studentId,
                 "studentName" to student.studentName,
                 "busNumber" to student.busNumber,
                 "pickupStop" to student.pickupStop,
                 "response" to student.response,
-                "status" to newStatus,
+                "status" to status,
+                "verificationMethod" to "MANUAL",
+                "verifiedByUid" to session.uid,
                 "timestamp" to FieldValue.serverTimestamp()
             )
         )
-
         batch.commit()
-            .addOnSuccessListener {
-                isError = false
-                feedback = "${student.studentName} marked as $newStatus ✓"
-            }
-            .addOnFailureListener { err ->
-                isError = true
-                feedback = friendlyFirestoreError(err, "Update failed")
-            }
+            .addOnSuccessListener { isError = false; feedback = "${student.studentName} marked $status." }
+            .addOnFailureListener { err -> isError = true; feedback = friendlyFirestoreError(err, "Update failed") }
     }
 
-    if (showQrVerifyDialog) {
-        AlertDialog(
-            onDismissRequest = { showQrVerifyDialog = false },
-            title = { Text("🎫 Verify QR Boarding Pass") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Enter/paste a student pass code (e.g. ${buildStudentQrPayload(session.busNumber, "STU001")})",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.DarkGray
-                    )
-                    OutlinedTextField(
-                        value = qrInput,
-                        onValueChange = { qrInput = it },
-                        label = { Text("QR Code Payload") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (students.isNotEmpty()) {
-                        Text("Quick Demo Scan:", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            students.forEach { s ->
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { qrInput = buildStudentQrPayload(s.busNumber, s.studentId) },
-                                    label = { Text(s.studentId) }
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val parsed = parseStudentQrPayload(qrInput)
-                        when {
-                            parsed == null -> {
-                                isError = true
-                                feedback = "Invalid QR pass format."
-                            }
-                            !parsed.busNumber.equals(session.busNumber, ignoreCase = true) -> {
-                                isError = true
-                                feedback = "Wrong bus! Pass is for ${parsed.busNumber}, not ${session.busNumber}."
-                            }
-                            else -> {
-                                val student = students.firstOrNull {
-                                    it.studentId.equals(parsed.studentId, ignoreCase = true)
-                                }
-                                when {
-                                    student == null -> {
-                                        isError = true
-                                        feedback = "Student ${parsed.studentId} is not assigned to ${session.busNumber}."
-                                    }
-                                    student.boardingStatus == "BOARDED" -> {
-                                        isError = false
-                                        feedback = "${student.studentName} is already marked BOARDED (duplicate scan ignored)."
-                                    }
-                                    else -> {
-                                        updateBoarding(student, "BOARDED")
-                                    }
-                                }
-                            }
-                        }
-                        qrInput = ""
-                        showQrVerifyDialog = false
-                    }
-                ) {
-                    Text("Verify & Board")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showQrVerifyDialog = false }) { Text("Cancel") }
-            }
-        )
-    }
-
-    val boardedCount = students.count { it.boardingStatus == "BOARDED" }
-    val absentCount = students.count { it.boardingStatus == "ABSENT" }
-    val waitingCount = students.count { it.boardingStatus != "BOARDED" && it.boardingStatus != "ABSENT" }
-
-    val filteredStudents = remember(students, searchQuery, selectedFilter) {
+    val boarded = students.count { it.boardingStatus == "BOARDED" }
+    val absent = students.count { it.boardingStatus == "ABSENT" }
+    val filtered = remember(students, search, filter) {
         students.filter { s ->
-            val matchesFilter = when (selectedFilter) {
+            val mf = when (filter) {
                 "BOARDED" -> s.boardingStatus == "BOARDED"
                 "ABSENT" -> s.boardingStatus == "ABSENT"
                 "WAITING" -> s.boardingStatus != "BOARDED" && s.boardingStatus != "ABSENT"
                 else -> true
             }
-            val q = searchQuery.trim().lowercase()
-            val matchesQuery = q.isEmpty() ||
-                s.studentName.lowercase().contains(q) ||
-                s.studentId.lowercase().contains(q) ||
-                s.pickupStop.lowercase().contains(q)
-            matchesFilter && matchesQuery
+            val q = search.trim().lowercase()
+            mf && (q.isEmpty() || s.studentName.lowercase().contains(q) || s.studentId.lowercase().contains(q) || s.pickupStop.lowercase().contains(q))
         }
     }
-    val groupedByStop = remember(filteredStudents) {
-        filteredStudents.groupBy { it.pickupStop }
-    }
+    val grouped = remember(filtered) { filtered.groupBy { it.pickupStop } }
 
-    GradientScreenContainer(
-        colors = listOf(AppColors.Purple, Color(0xFF9C27B0), Color(0xFFF3E5F5))
-    ) {
-        Text(
-            text = "👥 Student Boarding",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "${session.busNumber} • Grouped by Pickup Stop",
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color.White.copy(alpha = 0.9f)
-        )
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+    AppScreenContainer(title = "Student Boarding", subtitle = "${session.busNumber} • Grouped by pickup stop", onBack = onBack) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SummaryStatCard("Total", students.size.toString(), AppColors.Navy, Modifier.weight(1f))
-            SummaryStatCard("Boarded", boardedCount.toString(), AppColors.Green, Modifier.weight(1f))
-            SummaryStatCard("Waiting", waitingCount.toString(), AppColors.Amber, Modifier.weight(1f))
-            SummaryStatCard("Absent", absentCount.toString(), AppColors.Red, Modifier.weight(1f))
+            SummaryStatCard("Boarded", boarded.toString(), AppColors.Green, Modifier.weight(1f))
+            SummaryStatCard("Waiting", (students.size - boarded - absent).toString(), AppColors.Amber, Modifier.weight(1f))
+            SummaryStatCard("Absent", absent.toString(), AppColors.Red, Modifier.weight(1f))
         }
-
         Spacer(modifier = Modifier.height(12.dp))
-
-        PrimaryActionButton(
-            text = "🎫 Verify Student QR Pass",
-            color = AppColors.TealDark,
-            onClick = { showQrVerifyDialog = true }
-        )
-
+        PrimaryActionButton("Scan Secure QR Pass (Camera)", onClick = onOpenScanner)
         Spacer(modifier = Modifier.height(12.dp))
-
-        InfoCard {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                label = { Text("Search name, ID, or stop") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf("ALL" to "All", "WAITING" to "Waiting", "BOARDED" to "Boarded", "ABSENT" to "Absent")
-                    .forEach { (key, title) ->
-                        FilterChip(
-                            selected = selectedFilter == key,
-                            onClick = { selectedFilter = key },
-                            label = { Text(title) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AppColors.Purple,
-                                selectedLabelColor = Color.White
-                            )
-                        )
-                    }
-            }
-        }
-
-        if (feedback.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(12.dp))
-            InfoCard(containerColor = if (isError) AppColors.RedLight else AppColors.GreenLight) {
-                Text(
-                    text = feedback,
-                    color = if (isError) AppColors.Red else AppColors.Green,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        when {
-            loading -> InfoCard { Text("Loading students...", color = Color.Gray) }
-            filteredStudents.isEmpty() -> InfoCard {
-                Text("No students match your current filter.", color = Color.Gray)
-            }
-            else -> {
-                groupedByStop.forEach { (stopName, stopStudents) ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        StatusPill(
-                            text = "📍 $stopName (${stopStudents.size})",
-                            backgroundColor = Color.White.copy(alpha = 0.85f),
-                            contentColor = AppColors.Purple
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    stopStudents.forEach { student ->
-                        StudentBoardingCard(
-                            student = student,
-                            onBoarded = { updateBoarding(student, "BOARDED") },
-                            onAbsent = { updateBoarding(student, "ABSENT") },
-                            onReset = { updateBoarding(student, "WAITING") }
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-        BackToDashboardButton(color = AppColors.Purple, onClick = onBack)
-    }
-}
-
-@Composable
-private fun StudentBoardingCard(
-    student: StudentAssignment,
-    onBoarded: () -> Unit,
-    onAbsent: () -> Unit,
-    onReset: () -> Unit
-) {
-    val isBoarded = student.boardingStatus == "BOARDED"
-    val isAbsent = student.boardingStatus == "ABSENT"
-    val cardColor = when {
-        isBoarded -> AppColors.GreenLight
-        isAbsent -> AppColors.RedLight
-        else -> Color.White
-    }
-
-    InfoCard(containerColor = cardColor) {
-        Row(
+        OutlinedTextField(
+            value = search,
+            onValueChange = { search = it },
+            label = { Text("Search student or stop") },
+            singleLine = true,
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "👤 ${student.studentName}",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = AppColors.Navy
-                )
-                Text(
-                    text = "ID: ${student.studentId}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.DarkGray
-                )
+            shape = RoundedCornerShape(12.dp)
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("ALL" to "All", "WAITING" to "Waiting", "BOARDED" to "Boarded", "ABSENT" to "Absent").forEach { (k, label) ->
+                FilterChip(selected = filter == k, onClick = { filter = k }, label = { Text(label) })
             }
-            val respBg = when (student.response) {
-                "COMING" -> AppColors.GreenLight
-                "NOT_COMING" -> AppColors.RedLight
-                else -> Color(0xFFECEFF1)
-            }
-            val respFg = when (student.response) {
-                "COMING" -> AppColors.Green
-                "NOT_COMING" -> AppColors.Red
-                else -> AppColors.Slate
-            }
-            StatusPill(
-                text = student.response.replace("_", " "),
-                backgroundColor = respBg,
-                contentColor = respFg
-            )
         }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
+        Spacer(modifier = Modifier.height(10.dp))
+        FeedbackBanner(feedback, isError)
+        Spacer(modifier = Modifier.height(8.dp))
         when {
-            isBoarded || isAbsent -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (isBoarded) "🟢 BOARDING CONFIRMED ✓" else "🔴 MARKED ABSENT ✕",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isBoarded) AppColors.Green else AppColors.Red
-                    )
-                    OutlinedButton(onClick = onReset, shape = RoundedCornerShape(12.dp)) {
-                        Text("Undo", style = MaterialTheme.typography.labelMedium)
+            loading -> LoadingCard("Loading roster...")
+            filtered.isEmpty() -> EmptyStateCard("No matching students", "Adjust your search or status filter.")
+            else -> grouped.forEach { (stop, list) ->
+                SectionHeader("$stop (${list.size})")
+                list.forEach { s ->
+                    val isBoarded = s.boardingStatus == "BOARDED"
+                    val isAbsent = s.boardingStatus == "ABSENT"
+                    InfoCard {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(s.studentName, style = MaterialTheme.typography.titleMedium)
+                                Text(s.studentId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            StatusPill(
+                                s.boardingStatus,
+                                when {
+                                    isBoarded -> AppColors.GreenLight
+                                    isAbsent -> AppColors.RedLight
+                                    else -> AppColors.AmberLight
+                                },
+                                when {
+                                    isBoarded -> AppColors.Green
+                                    isAbsent -> AppColors.Red
+                                    else -> AppColors.Amber
+                                }
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        if (isBoarded || isAbsent) {
+                            OutlinedButton(onClick = { updateManual(s, "WAITING") }, modifier = Modifier.fillMaxWidth()) {
+                                Text("Reset to Waiting")
+                            }
+                        } else {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { updateManual(s, "BOARDED") },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AppColors.Green)
+                                ) { Text("Boarded", color = Color.White) }
+                                Button(
+                                    onClick = { updateManual(s, "ABSENT") },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AppColors.Red)
+                                ) { Text("Absent", color = Color.White) }
+                            }
+                        }
                     }
-                }
-            }
-            else -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Button(
-                        onClick = onBoarded,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = AppColors.Green),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("✓ BOARDED", color = Color.White)
-                    }
-                    Button(
-                        onClick = onAbsent,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = AppColors.Red),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("✕ ABSENT", color = Color.White)
-                    }
+                    Spacer(modifier = Modifier.height(10.dp))
                 }
             }
         }

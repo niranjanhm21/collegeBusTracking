@@ -1,5 +1,6 @@
 package com.example.collegebustracker.auth
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,7 +18,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -31,17 +31,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.collegebustracker.data.Collections
-import com.example.collegebustracker.data.DEFAULT_BUS_NUMBER
 import com.example.collegebustracker.data.UserSession
 import com.example.collegebustracker.ui.components.AppColors
+import com.example.collegebustracker.ui.components.FeedbackBanner
+import com.example.collegebustracker.ui.components.StatusPill
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
 import java.util.Locale
@@ -54,71 +55,49 @@ fun loadUserSession(
 ) {
     val db = FirebaseFirestore.getInstance()
     val userRef = db.collection(Collections.USERS).document(uid)
-    userRef.get(Source.SERVER)
-        .addOnFailureListener {
-            // Fall back to cache only if offline/server unreachable
-            userRef.get(Source.CACHE)
-                .addOnSuccessListener { cachedDoc ->
-                    if (!cachedDoc.exists()) {
-                        onError("User profile not found in database.")
-                        return@addOnSuccessListener
-                    }
-                    val role = cachedDoc.getString("role")?.trim()?.uppercase(Locale.getDefault())
-                    if (role !in listOf("STUDENT", "DRIVER", "ADMIN")) {
-                        onError("Invalid or missing user role: ${role ?: "none"}.")
-                        return@addOnSuccessListener
-                    }
-                    val rawBus = cachedDoc.getString("busNumber")?.trim().orEmpty()
-                    val rawStu = cachedDoc.getString("studentId")?.trim().orEmpty()
-                    onSuccess(
-                        UserSession(
-                            uid = uid,
-                            email = cachedDoc.getString("email") ?: fallbackEmail,
-                            role = role!!,
-                            fullName = cachedDoc.getString("fullName")
-                                ?: cachedDoc.getString("name")
-                                ?: fallbackEmail.substringBefore("@").replaceFirstChar { it.uppercase() },
-                            studentId = rawStu.ifEmpty { uid.take(6).uppercase(Locale.getDefault()) },
-                            busNumber = rawBus.ifEmpty { DEFAULT_BUS_NUMBER },
-                            pickupStop = cachedDoc.getString("pickupStop") ?: "Assigned Pickup Stop",
-                            hasBusNumberInProfile = rawBus.isNotEmpty(),
-                            hasStudentIdInProfile = rawStu.isNotEmpty()
-                        )
-                    )
-                }
-                .addOnFailureListener { error ->
-                    onError("Failed to load profile: ${error.message ?: "Unknown error"}")
-                }
+
+    fun parseSnapshot(doc: DocumentSnapshot) {
+        if (!doc.exists()) {
+            onError("Your account profile is not configured. Contact your transport administrator.")
+            return
         }
-        .addOnSuccessListener { doc ->
-            if (!doc.exists()) {
-                onError("User profile not found in database.")
-                return@addOnSuccessListener
-            }
-
-            val role = doc.getString("role")?.trim()?.uppercase(Locale.getDefault())
-            if (role !in listOf("STUDENT", "DRIVER", "ADMIN")) {
-                onError("Invalid or missing user role: ${role ?: "none"}.")
-                return@addOnSuccessListener
-            }
-
-            val rawBusNumber = doc.getString("busNumber")?.trim().orEmpty()
-            val rawStudentId = doc.getString("studentId")?.trim().orEmpty()
-
-            val session = UserSession(
+        val role = doc.getString("role")?.trim()?.uppercase(Locale.US)
+        if (role !in listOf("STUDENT", "DRIVER", "ADMIN")) {
+            onError("Account role is invalid or missing. Contact your transport administrator.")
+            return
+        }
+        val rawBus = doc.getString("busNumber")?.trim()?.uppercase(Locale.US).orEmpty()
+        val rawStudentId = doc.getString("studentId")?.trim()?.uppercase(Locale.US).orEmpty()
+        if ((role == "STUDENT" || role == "DRIVER") && rawBus.isEmpty()) {
+            onError("No bus assignment found on your profile. Contact your transport administrator.")
+            return
+        }
+        onSuccess(
+            UserSession(
                 uid = uid,
                 email = doc.getString("email") ?: fallbackEmail,
                 role = role!!,
                 fullName = doc.getString("fullName")
                     ?: doc.getString("name")
                     ?: fallbackEmail.substringBefore("@").replaceFirstChar { it.uppercase() },
-                studentId = rawStudentId.ifEmpty { uid.take(6).uppercase(Locale.getDefault()) },
-                busNumber = rawBusNumber.ifEmpty { DEFAULT_BUS_NUMBER },
-                pickupStop = doc.getString("pickupStop") ?: "Assigned Pickup Stop",
-                hasBusNumberInProfile = rawBusNumber.isNotEmpty(),
+                studentId = rawStudentId,
+                busNumber = rawBus,
+                pickupStop = doc.getString("pickupStop")?.trim().orEmpty(),
+                hasBusNumberInProfile = rawBus.isNotEmpty(),
                 hasStudentIdInProfile = rawStudentId.isNotEmpty()
             )
-            onSuccess(session)
+        )
+    }
+
+    // Fetch fresh profile from server first; fall back to local cache only if offline.
+    userRef.get(Source.SERVER)
+        .addOnSuccessListener { doc -> parseSnapshot(doc) }
+        .addOnFailureListener {
+            userRef.get(Source.CACHE)
+                .addOnSuccessListener { cachedDoc -> parseSnapshot(cachedDoc) }
+                .addOnFailureListener {
+                    onError("Unable to verify your account. Check your internet connection.")
+                }
         }
 }
 
@@ -127,25 +106,15 @@ fun LoginScreen(
     onSignedIn: (UserSession) -> Unit
 ) {
     val auth = remember { FirebaseAuth.getInstance() }
-
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        AppColors.Navy,
-                        AppColors.Blue,
-                        Color(0xFF64B5F6)
-                    )
-                )
-            )
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background
     ) {
         Column(
             modifier = Modifier
@@ -157,65 +126,66 @@ fun LoginScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(18.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "CB",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
             Text(
-                text = "🚌",
-                style = MaterialTheme.typography.displayLarge
+                text = "CollegeBusTracker",
+                style = MaterialTheme.typography.headlineLarge,
+                color = MaterialTheme.colorScheme.onBackground
             )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "COLLEGE BUS",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
-
-            Text(
-                text = "TRACKER",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = Color(0xFFFFD54F)
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = "Safer Rides • Brighter Tomorrows",
+                text = "Secure campus transit management",
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.White.copy(alpha = 0.92f)
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            StatusPill(
+                text = "VERSION 2.0",
+                backgroundColor = AppColors.LightBlue,
+                contentColor = AppColors.Navy
             )
 
             Spacer(modifier = Modifier.height(28.dp))
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(28.dp),
-                color = Color.White,
-                shadowElevation = 6.dp
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text(
-                        text = "Welcome Back! 👋",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = AppColors.Navy
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = "Sign in to continue your journey",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.Gray
-                    )
-
-                    Spacer(modifier = Modifier.height(22.dp))
+                    Column {
+                        Text(
+                            text = "Sign in",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Use your assigned college transport account",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
 
                     OutlinedTextField(
                         value = email,
@@ -223,15 +193,12 @@ fun LoginScreen(
                             email = it
                             if (message.isNotEmpty()) message = ""
                         },
-                        label = { Text("Email") },
-                        placeholder = { Text("Enter your email") },
+                        label = { Text("Email address") },
                         singleLine = true,
                         enabled = !isLoading,
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
+                        shape = RoundedCornerShape(12.dp)
                     )
-
-                    Spacer(modifier = Modifier.height(14.dp))
 
                     OutlinedTextField(
                         value = password,
@@ -240,33 +207,25 @@ fun LoginScreen(
                             if (message.isNotEmpty()) message = ""
                         },
                         label = { Text("Password") },
-                        placeholder = { Text("Enter your password") },
                         singleLine = true,
                         enabled = !isLoading,
-                        visualTransformation = if (passwordVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
+                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
                             TextButton(onClick = { passwordVisible = !passwordVisible }) {
                                 Text(
-                                    text = if (passwordVisible) "HIDE" else "SHOW",
-                                    color = Color(0xFF1565C0),
+                                    text = if (passwordVisible) "Hide" else "Show",
                                     style = MaterialTheme.typography.labelMedium
                                 )
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
+                        shape = RoundedCornerShape(12.dp)
                     )
-
-                    Spacer(modifier = Modifier.height(22.dp))
 
                     Button(
                         onClick = {
                             if (email.isBlank() || password.isBlank()) {
-                                message = "Please enter both email and password."
+                                message = "Enter both email and password."
                                 return@Button
                             }
                             isLoading = true
@@ -276,7 +235,7 @@ fun LoginScreen(
                                     val uid = result.user?.uid
                                     if (uid == null) {
                                         isLoading = false
-                                        message = "User ID not found."
+                                        message = "Authentication failed. Please retry."
                                         return@addOnSuccessListener
                                     }
                                     loadUserSession(
@@ -293,17 +252,16 @@ fun LoginScreen(
                                         }
                                     )
                                 }
-                                .addOnFailureListener { error ->
+                                .addOnFailureListener {
                                     isLoading = false
-                                    message = "Login failed: ${error.message ?: "Check credentials"}"
+                                    message = "Sign-in failed. Verify your email, password, and network connection."
                                 }
                         },
                         enabled = !isLoading,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(54.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AppColors.Navy)
+                            .height(50.dp),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         if (isLoading) {
                             Row(
@@ -311,44 +269,27 @@ fun LoginScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    color = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
                                     strokeWidth = 2.dp
                                 )
-                                Text(text = "Signing in...", color = Color.White)
+                                Text("Signing in...")
                             }
                         } else {
-                            Text(
-                                text = "LOGIN  →",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Color.White
-                            )
+                            Text("Sign in")
                         }
                     }
 
-                    if (message.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AppColors.Red
-                        )
-                    }
+                    FeedbackBanner(message = message, isError = true)
                 }
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
-
+            Spacer(modifier = Modifier.height(20.dp))
             Text(
-                text = "🎓 College Transportation System",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.White
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Students • Drivers • College Admin",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.88f)
+                text = "Role-based access for Students, Drivers, and Transport Administrators.\nLocation and ETA estimates depend on live device connectivity.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
             )
         }
     }

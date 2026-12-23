@@ -13,3 +13,17 @@
 .externalNativeBuild
 .cxx
 local.properties
+# Node / Cloud Functions / Rules Tests
+node_modules/
+functions/lib/
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
+# Secrets & signing keys
+*.jks
+*.keystore
+key.properties
+service-account*.json
+.env
+.env.*

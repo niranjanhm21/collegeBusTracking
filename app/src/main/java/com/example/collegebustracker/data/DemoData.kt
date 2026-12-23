@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import androidx.core.net.toUri
+import com.example.collegebustracker.domain.RouteStop
+import com.example.collegebustracker.location.GpsValidator
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FirebaseFirestore
 import java.text.SimpleDateFormat
@@ -16,45 +18,22 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-const val DEFAULT_BUS_NUMBER = "BUS001"
 const val STALE_LOCATION_THRESHOLD_MS = 2 * 60 * 1000L
 const val OVERSPEED_LIMIT_KMH = 45.0
 const val APPROACHING_STOP_KM = 0.5
 const val ARRIVING_NOW_KM = 0.15
 
-val DEFAULT_ROUTE_STOPS = listOf(
-    "College Main Gate",
-    "Stop 1 - Main Road",
-    "Stop 2 - Village Junction",
-    "Stop 3 - Bus Stand",
-    "Stop 4 - Market",
-    "Stop 5 - Final Pickup Point"
-)
-
-data class StopCoordinate(val latitude: Double, val longitude: Double)
-
-// Sample demo stop coordinates (used for Haversine ETA when Firestore stops don't include coordinates yet)
-val DEFAULT_STOP_COORDINATES: Map<String, StopCoordinate> = mapOf(
-    "college main gate" to StopCoordinate(19.0760, 72.8777),
-    "main road" to StopCoordinate(19.0825, 72.8810),
-    "village junction" to StopCoordinate(19.0890, 72.8860),
-    "bus stand" to StopCoordinate(19.0940, 72.8910),
-    "market" to StopCoordinate(19.0990, 72.8960),
-    "final pickup point" to StopCoordinate(19.1045, 72.9010)
-)
-
 val TRIP_STATUS_OPTIONS = listOf(
-    TripStatusOption("READY", "🟢", "Ready to Start", "Bus is ready at starting point"),
-    TripStatusOption("STARTED", "🚌", "Left Starting Point", "Bus has started its route"),
-    TripStatusOption("FIRST_STUDENT_PICKED", "👤", "Picked First Student", "Pickup is underway"),
-    TripStatusOption("RUNNING_LATE", "⏰", "Running Late", "Expect a slight delay"),
-    TripStatusOption("ROUTE_COMPLETED", "🏁", "Route Completed", "All stops covered"),
-    TripStatusOption("REACHED_COLLEGE", "🏫", "Reached College", "Trip completed safely")
+    TripStatusOption("READY", "Ready", "Bus is ready at the starting point"),
+    TripStatusOption("STARTED", "In Transit", "Bus has left the starting point"),
+    TripStatusOption("FIRST_STUDENT_PICKED", "Pickup Underway", "First student has boarded"),
+    TripStatusOption("RUNNING_LATE", "Delayed", "Expect a slight schedule delay"),
+    TripStatusOption("ROUTE_COMPLETED", "Route Completed", "All scheduled stops completed"),
+    TripStatusOption("REACHED_COLLEGE", "Arrived at Campus", "Trip completed safely")
 )
 
 data class TripStatusOption(
     val code: String,
-    val icon: String,
     val label: String,
     val description: String
 )
@@ -126,12 +105,6 @@ data class IssueReportItem(
     val createdAtMs: Long?
 )
 
-data class QrPassData(
-    val busNumber: String,
-    val studentId: String,
-    val dateKey: String
-)
-
 object Collections {
     const val USERS = "users"
     const val BUSES = "buses"
@@ -142,6 +115,9 @@ object Collections {
     const val SOS_ALERTS = "sosAlerts"
     const val ROUTES = "routes"
     const val ISSUES = "issues"
+    const val TRIPS = "trips"
+    const val BUS_NOTICES = "busNotices"
+    const val AUDIT_LOGS = "auditLogs"
 }
 
 fun extractTimestampMillis(value: Any?): Long? = when (value) {
@@ -182,20 +158,22 @@ fun todayDateKey(nowMs: Long = System.currentTimeMillis()): String {
 fun tripStatusDisplay(code: String?): TripStatusOption {
     val normalized = code?.uppercase(Locale.getDefault()) ?: "READY"
     return TRIP_STATUS_OPTIONS.firstOrNull { it.code == normalized }
-        ?: TripStatusOption(normalized, "🚌", normalized.replace("_", " "), "Latest trip status")
+        ?: TripStatusOption(normalized, normalized.replace("_", " "), "Latest trip status")
 }
 
 // =====================================================
-// Smart Distance, ETA & Safety Speed Utilities
+// Route-Validated Distance, ETA & Speed Helpers
+// (Zero fabricated/hardcoded Mumbai stop fallbacks!)
 // =====================================================
 
-fun lookupDemoStopCoordinate(stopName: String?): StopCoordinate? {
-    if (stopName.isNullOrBlank()) return null
-    val normalized = stopName.trim().lowercase(Locale.getDefault())
-    DEFAULT_STOP_COORDINATES.entries.firstOrNull { normalized.contains(it.key) }?.let {
-        return it.value
+fun findMatchingStopWithCoordinates(stops: List<RouteStop>, pickupStopName: String?): RouteStop? {
+    if (pickupStopName.isNullOrBlank() || stops.isEmpty()) return null
+    val query = pickupStopName.trim().lowercase(Locale.getDefault())
+    val exact = stops.firstOrNull { it.name.trim().lowercase(Locale.getDefault()) == query && it.hasValidCoordinates }
+    if (exact != null) return exact
+    return stops.firstOrNull {
+        it.hasValidCoordinates && it.name.trim().lowercase(Locale.getDefault()).contains(query)
     }
-    return DEFAULT_STOP_COORDINATES["village junction"]
 }
 
 fun calculateDistanceKm(
@@ -219,11 +197,16 @@ fun isApproachingStop(distanceKm: Double?, thresholdKm: Double = APPROACHING_STO
     return distanceKm != null && distanceKm >= 0.0 && distanceKm <= thresholdKm
 }
 
-fun estimateEtaMinutesRange(distanceKm: Double, speedKmh: Double? = null): String {
+fun estimateEtaMinutesRange(
+    distanceKm: Double,
+    speedKmh: Double? = null,
+    isFreshLocation: Boolean = true
+): String? {
+    if (!isFreshLocation || distanceKm.isNaN() || distanceKm < 0.0) return null
     if (distanceKm <= ARRIVING_NOW_KM) return "Arriving now"
     val effectiveSpeed = when {
         speedKmh != null && speedKmh >= 12.0 -> speedKmh.coerceAtMost(55.0)
-        else -> 25.0 // sensible campus route average when stationary/unknown
+        else -> 25.0
     }
     val rawMinutes = (distanceKm / effectiveSpeed) * 60.0
     val low = (rawMinutes * 0.85).roundToInt().coerceAtLeast(1)
@@ -319,29 +302,6 @@ fun normalizeResponseStatus(raw: String?): String {
 }
 
 // =====================================================
-// QR Boarding Pass Payload (Non-Sensitive Demo Token)
-// =====================================================
-
-fun buildStudentQrPayload(
-    busNumber: String,
-    studentId: String,
-    dateKey: String = todayDateKey()
-): String {
-    return "CBT|${busNumber.trim().uppercase(Locale.US)}|${studentId.trim().uppercase(Locale.US)}|${dateKey.trim()}"
-}
-
-fun parseStudentQrPayload(raw: String?): QrPassData? {
-    if (raw.isNullOrBlank()) return null
-    val parts = raw.trim().split("|")
-    if (parts.size != 4 || parts[0] != "CBT") return null
-    val busNumber = parts[1].trim()
-    val studentId = parts[2].trim()
-    val dateKey = parts[3].trim()
-    if (busNumber.isEmpty() || studentId.isEmpty() || dateKey.isEmpty()) return null
-    return QrPassData(busNumber = busNumber, studentId = studentId, dateKey = dateKey)
-}
-
-// =====================================================
 // Attendance CSV Export (RFC 4180 Safe)
 // =====================================================
 
@@ -386,15 +346,17 @@ fun shareCsvText(context: Context, title: String, csvContent: String) {
 }
 
 // =====================================================
-// Error Formatting & Firestore / Maps Helpers
+// Safe Error Formatting & Maps Helper
 // =====================================================
 
-fun friendlyFirestoreError(error: Exception?, fallback: String = "Operation failed"): String {
+fun friendlyFirestoreError(error: Exception?, fallback: String = "Unable to complete request"): String {
     val msg = error?.message ?: return fallback
-    return if (msg.contains("PERMISSION_DENIED", ignoreCase = true)) {
-        "Permission denied by Firestore rules. Ensure your users/{uid} profile has busNumber (e.g. BUS001) and matching role."
-    } else {
-        "$fallback: $msg"
+    return when {
+        msg.contains("PERMISSION_DENIED", ignoreCase = true) ->
+            "Access denied. Check your role and assigned bus profile."
+        msg.contains("UNAVAILABLE", ignoreCase = true) || msg.contains("UnknownHost", ignoreCase = true) ->
+            "You appear to be offline. Check your connection and try again."
+        else -> fallback
     }
 }
 
@@ -404,11 +366,14 @@ fun openInGoogleMaps(
     longitude: Double,
     label: String = "College Bus"
 ) {
+    if (!GpsValidator.isValidCoordinate(latitude, longitude)) {
+        Toast.makeText(context, "Location coordinates unavailable", Toast.LENGTH_SHORT).show()
+        return
+    }
     val encodedLabel = android.net.Uri.encode(label)
     val geoUri = "geo:$latitude,$longitude?q=$latitude,$longitude($encodedLabel)".toUri()
-    val geoIntent = Intent(Intent.ACTION_VIEW, geoUri)
     try {
-        context.startActivity(geoIntent)
+        context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
     } catch (_: ActivityNotFoundException) {
         val webUri = "https://www.google.com/maps/search/?api=1&query=$latitude,$longitude".toUri()
         try {
@@ -436,7 +401,7 @@ fun findBusDocumentAndUpdate(
                     .addOnSuccessListener { onComplete(true, null) }
                     .addOnFailureListener { err -> onComplete(false, err) }
             } else {
-                onComplete(false, IllegalStateException("Bus $busNumber not found"))
+                onComplete(false, IllegalStateException("Bus not found"))
             }
         }
         .addOnFailureListener { err -> onComplete(false, err) }

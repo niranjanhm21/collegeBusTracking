@@ -1,26 +1,38 @@
 rules_version = '2';
 
 // ===============================================================
-// Assumed Data Model — CollegeBusTracker (Default Database)
+// Assumed Data Model — CollegeBusTracker 2.0 (Default Database)
 // ===============================================================
 //
 // Authority Model:
-//   - Roles ('STUDENT' | 'DRIVER' | 'ADMIN') are read from either a
-//     Firebase Auth custom claim (request.auth.token.role) OR the
-//     admin-controlled profile document at /users/{request.auth.uid}.
-//   - Because /users/{uid} is ADMIN-write-only, users cannot escalate
-//     their own role, busNumber, or studentId.
-//   - Demo Account Requirement: Every STUDENT and DRIVER profile in
-//     /users/{uid} MUST have a non-empty 'busNumber' (e.g., "BUS001")
-//     so bus-scoped reads, writes, and whereEqualTo("busNumber", ...)
-//     queries succeed. STUDENT accounts using studentId-based lookups
-//     on studentAssignments / studentBoarding should also set 'studentId'.
+//   - Roles ('STUDENT' | 'DRIVER' | 'ADMIN') are resolved from Firebase Auth
+//     custom claims (request.auth.token.role) FIRST, with a safe migration
+//     fallback to the admin-controlled profile doc at /users/{request.auth.uid}.
+//     When a non-empty role claim is present, it is authoritative (no fallback).
+//   - Bus scoping (busNumber) and student scoping (studentId) likewise prefer
+//     custom claims (request.auth.token.busNumber / studentId) and fall back to
+//     /users/{request.auth.uid}.
+//   - Because /users/{uid} is ADMIN-write-only, users cannot escalate their
+//     own role, busNumber, or studentId.
+//   - Demo / Migration Requirement: Every STUDENT and DRIVER account MUST have
+//     a non-empty 'busNumber' (via custom claim or /users/{uid}) so bus-scoped
+//     reads, writes, and whereEqualTo("busNumber", ...) queries succeed.
+//     STUDENT accounts using studentId-based lookups on studentAssignments /
+//     studentBoarding should also set 'studentId'.
 //
 // Timestamp Compatibility Note:
-//   - Some existing screens write System.currentTimeMillis() (int epoch ms),
-//     while newer code uses FieldValue.serverTimestamp() (timestamp).
-//     isValidTimeValue() accepts both valid Firestore timestamps and
-//     bounded positive epoch-millisecond integers (year <= 2100).
+//   - Newer code uses FieldValue.serverTimestamp() (Firestore timestamp), while
+//     some legacy screens write System.currentTimeMillis() (int epoch ms).
+//     isValidTimeValue() accepts Firestore timestamps or bounded positive
+//     epoch-millisecond integers (year <= 2100).
+//
+// Backend-Authoritative Collections (Client write: false):
+//   - trips/{tripId}: Managed strictly by Cloud Functions Admin SDK
+//     (startTrip / endTrip).
+//   - qrPasses/{tokenHash}: SHA-256 hashed tokens issued & atomically redeemed
+//     strictly by Cloud Functions Admin SDK (raw tokens are never stored).
+//   - auditLogs/{logId}: Append-only security & operational audit log written
+//     strictly by Cloud Functions Admin SDK.
 //
 // Collection: users
 // Document ID: {uid} (Firebase Auth UID)
@@ -33,22 +45,56 @@ rules_version = '2';
 //   - studentId: string (optional, 1..50 chars)
 //   - busNumber: string (optional, 1..30 chars)
 //   - pickupStop: string (optional, 1..120 chars)
+//   - active: bool (optional)
+//   - phone: string (optional, 0..25 chars)
+//   - department: string (optional, 0..100 chars)
 //
 // Collection: buses
 // Document ID: {busDocId}
-// Access: Read by any signed-in user. Create/Delete by ADMIN.
-//         Update by ADMIN, or assigned DRIVER (telemetry/status fields only).
+// Access: Read by ADMIN or same-bus STUDENT/DRIVER only.
+//         Create/Delete by ADMIN.
+//         Update by ADMIN, or assigned DRIVER (telemetry/status fields only;
+//         busNumber, driverName, driverUid, and activeTripId are immutable by DRIVER).
 // Fields:
 //   - busNumber: string (required, 1..30 chars, immutable by DRIVER)
 //   - driverName: string (optional, 1..100 chars, immutable by DRIVER)
 //   - driverUid: string (optional, 0..128 chars, immutable by DRIVER)
+//   - activeTripId: string (optional, 0..128 chars, immutable by DRIVER / Admin SDK)
 //   - status: string (optional, 1..60 chars)
 //   - driverStatus: string (optional, valid trip status enum)
 //   - latitude: number (optional, -90..90)
 //   - longitude: number (optional, -180..180)
 //   - speedKmh: number (optional, 0..200)
+//   - locationAccuracyMeters: number (optional, 0..5000)
 //   - locationTracking: bool (optional)
 //   - locationUpdatedAt: timestamp | int epoch ms (optional)
+//
+// Collection: routes
+// Document ID: {busNumber} (must match data.busNumber)
+// Access: Read by ADMIN or same-bus STUDENT/DRIVER only. Write by ADMIN only.
+// Fields:
+//   - busNumber: string (required, 1..30 chars, matches doc ID)
+//   - routeName: string (optional, 0..100 chars)
+//   - stops: list (required, 1..50 items; each item is either a string
+//     1..120 chars [legacy] OR a map { name, latitude?, longitude?, order? })
+//   - updatedAt: timestamp | int epoch ms (optional)
+//
+// Collection: driverStatus
+// Document ID: {busNumber} (must match data.busNumber)
+// Access: Read by ADMIN or same-bus STUDENT/DRIVER only.
+//         Create/Update by ADMIN or same-bus DRIVER. Delete by ADMIN.
+// Fields:
+//   - busNumber: string (required, 1..30 chars, matches doc ID)
+//   - status: string (required, valid trip status enum)
+//   - updatedAt: timestamp | int epoch ms (optional)
+//
+// Collection: trips
+// Document ID: {tripId}
+// Access: Read by ADMIN or same-bus STUDENT/DRIVER.
+//         Write: DENIED (managed strictly via Cloud Functions Admin SDK).
+// Expected backend fields:
+//   - tripId, busNumber, driverUid, status ('ACTIVE'|'COMPLETED'|'CANCELLED'),
+//     startedAt, endedAt, startLatitude, startLongitude, endLatitude, endLongitude
 //
 // Collection: studentAssignments
 // Document ID: {docId}
@@ -73,14 +119,15 @@ rules_version = '2';
 //   - status: string (required, 'COMING' | 'NOT_COMING')
 //   - busNumber: string (required, 1..30 chars)
 //   - studentUid: string (optional, 1..128 chars, immutable once set)
-//   - studentId: string (optional, 1..50 chars; must match users/{uid}.studentId when set)
+//   - studentId: string (optional, 1..50 chars; must match user studentId when set)
 //   - studentName: string (optional, 1..100 chars)
 //   - updatedAt: timestamp | int epoch ms (optional)
 //
 // Collection: studentBoarding
 // Document ID: {studentId} (must match data.studentId)
 // Access: Read by ADMIN, same-bus DRIVER, or matching STUDENT.
-//         Create/Update/Delete by ADMIN or same-bus DRIVER.
+//         Create/Update/Delete by ADMIN or same-bus DRIVER (legacy fallback).
+//         QR redemption writes happen strictly via Admin SDK ('QR_BACKEND').
 // Fields:
 //   - studentId: string (required, 1..50 chars, matches doc ID, immutable)
 //   - studentName: string (required, 1..100 chars)
@@ -90,47 +137,58 @@ rules_version = '2';
 //   - response: string (optional, 0..40 chars)
 //   - status: string (required, 'WAITING' | 'BOARDED' | 'ABSENT')
 //   - timestamp: timestamp | int epoch ms (optional)
+//   - tripId: string (optional, 1..128 chars)
+//   - verificationMethod: string (optional, 'MANUAL' | 'QR_BACKEND';
+//                         clients with DRIVER role may only write 'MANUAL')
+//   - verifiedByUid: string (optional, 1..128 chars; DRIVER must match own uid)
 //
-// Collection: driverStatus
-// Document ID: {busNumber} (must match data.busNumber)
-// Access: Read by any signed-in user. Create/Update by ADMIN or same-bus DRIVER.
-//         Delete by ADMIN.
-// Fields:
-//   - busNumber: string (required, 1..30 chars, matches doc ID)
-//   - status: string (required, valid trip status enum)
-//   - updatedAt: timestamp | int epoch ms (optional)
+// Collection: qrPasses
+// Document ID: {tokenHash} (SHA-256 hex hash of one-time QR token)
+// Access: Read by ADMIN only. Write: DENIED (Cloud Functions Admin SDK only).
+// Expected backend fields:
+//   - tokenHash, studentUid, studentId, busNumber, tripId, dateKey,
+//     expiresAt, used, usedAt, redeemedByUid, createdAt
 //
 // Collection: sosAlerts
 // Document ID: {alertId}
-// Access: Read by ADMIN, same-bus DRIVER, or same-bus STUDENT.
-//         Create by same-bus DRIVER (status == 'ACTIVE') or ADMIN.
-//         Update/Delete by ADMIN (with monotonic status transitions).
+// Access: Read by ADMIN or same-bus DRIVER ONLY (STUDENT read REMOVED to
+//         prevent exposing private/medical emergency details).
+//         Create by ADMIN or same-bus DRIVER (status == 'ACTIVE', driverUid == auth.uid).
+//         Update/Delete by ADMIN (monotonic status transitions).
 // Fields:
 //   - busNumber: string (required, 1..30 chars, immutable once set)
 //   - alertType: string (optional, 1..50 chars)
 //   - message: string (required, 0..1000 chars — empty allowed for urgent SOS tap)
 //   - status: string (required, 'ACTIVE' | 'ACKNOWLEDGED' | 'RESOLVED')
-//   - driverUid: string (optional, 1..128 chars, immutable once set)
+//   - driverUid: string (required for DRIVER create, optional for ADMIN, 1..128 chars, immutable once set)
 //   - latitude: number (optional, -90..90)
 //   - longitude: number (optional, -180..180)
 //   - createdAt: timestamp | int epoch ms (optional, immutable once set)
 //   - acknowledgedAt: timestamp | int epoch ms (optional)
 //   - resolvedAt: timestamp | int epoch ms (optional)
 //
-// Collection: routes
-// Document ID: {busNumber} (must match data.busNumber)
-// Access: Read by any signed-in user. Write by ADMIN only.
+// Collection: busNotices
+// Document ID: {noticeId}
+// Access: Read by ADMIN or same-bus STUDENT/DRIVER (non-sensitive notices).
+//         Create by ADMIN or same-bus DRIVER.
+//         Update/Delete by ADMIN.
 // Fields:
-//   - busNumber: string (required, 1..30 chars, matches doc ID)
-//   - routeName: string (optional, 1..100 chars)
-//   - stops: list of strings (required, 1..50 items, each non-empty <= 120 chars)
-//   - updatedAt: timestamp | int epoch ms (optional)
+//   - busNumber: string (required, 1..30 chars, immutable once set)
+//   - title: string (optional, 1..100 chars)
+//   - message: string (required, 1..500 chars)
+//   - severity: string (required, 'INFO' | 'WARNING' | 'ALERT')
+//   - createdByUid: string (optional, 1..128 chars; DRIVER must match auth.uid, immutable once set)
+//   - tripId: string (optional, 1..128 chars, immutable once set)
+//   - sourceAlertId: string (optional, 1..128 chars, immutable once set)
+//   - active: bool (optional)
+//   - createdAt: timestamp | int epoch ms (optional, immutable once set)
+//   - expiresAt: timestamp | int epoch ms (optional)
 //
 // Collection: issues
 // Document ID: {issueId}
 // Access: Read by ADMIN or reporting STUDENT.
 //         Create by STUDENT (status == 'OPEN', studentUid == auth.uid).
-//         Update by ADMIN (status transitions only; report content immutable).
+//         Update by ADMIN (monotonic status transitions; report content immutable).
 //         Delete by ADMIN.
 // Fields:
 //   - studentUid: string (required, 1..128 chars, immutable)
@@ -141,6 +199,10 @@ rules_version = '2';
 //   - description: string (required, 1..2000 chars, immutable)
 //   - status: string (required, 'OPEN' | 'REVIEWED' | 'RESOLVED')
 //   - createdAt: timestamp | int epoch ms (optional, immutable)
+//
+// Collection: auditLogs
+// Document ID: {logId}
+// Access: Read by ADMIN only. Write: DENIED (append-only via Cloud Functions Admin SDK).
 //
 // ===============================================================
 
@@ -171,11 +233,17 @@ service cloud.firestore {
       return get(userDocPath()).data;
     }
 
-    // Prefer custom auth claim if present; fall back to admin-controlled users/{uid}.role
+    function tokenRole() {
+      return isAuthenticated() ? request.auth.token.get('role', '') : '';
+    }
+
+    // Prefer Firebase Auth custom claim when non-empty; fall back to
+    // admin-controlled users/{uid}.role for migration compatibility.
     function hasRole(roleName) {
       return isAuthenticated() && (
-        request.auth.token.get('role', '') == roleName ||
-        (hasUserDoc() && currentUserData().get('role', '') == roleName)
+        (tokenRole() is string && tokenRole().size() > 0)
+          ? tokenRole() == roleName
+          : (hasUserDoc() && currentUserData().get('role', '') == roleName)
       );
     }
 
@@ -191,12 +259,24 @@ service cloud.firestore {
       return hasRole('STUDENT');
     }
 
+    function tokenBusNumber() {
+      return isAuthenticated() ? request.auth.token.get('busNumber', '') : '';
+    }
+
     function userBusNumber() {
-      return hasUserDoc() ? currentUserData().get('busNumber', '') : '';
+      return (tokenBusNumber() is string && tokenBusNumber().size() > 0)
+        ? tokenBusNumber()
+        : (hasUserDoc() ? currentUserData().get('busNumber', '') : '');
+    }
+
+    function tokenStudentId() {
+      return isAuthenticated() ? request.auth.token.get('studentId', '') : '';
     }
 
     function userStudentId() {
-      return hasUserDoc() ? currentUserData().get('studentId', '') : '';
+      return (tokenStudentId() is string && tokenStudentId().size() > 0)
+        ? tokenStudentId()
+        : (hasUserDoc() ? currentUserData().get('studentId', '') : '');
     }
 
     // Guards against empty-string == empty-string matches when busNumber is unset
@@ -277,7 +357,7 @@ service cloud.firestore {
       ];
     }
 
-    // Accepts Firestore timestamp or positive epoch ms up to 2100-01-01
+    // Accepts Firestore timestamp (preferred serverTimestamp) or positive epoch ms up to 2100-01-01
     function isValidTimeValue(value) {
       return value is timestamp ||
              (value is int && value > 0 && value <= 4102444800000);
@@ -302,9 +382,31 @@ service cloud.firestore {
              (data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 200);
     }
 
+    function isValidOptionalAccuracy(data) {
+      return !('locationAccuracyMeters' in data) ||
+             (data.locationAccuracyMeters is number &&
+              data.locationAccuracyMeters >= 0 &&
+              data.locationAccuracyMeters <= 5000);
+    }
+
+    function isValidStopMap(stop) {
+      return stop is map &&
+             stop.keys().hasAll(['name']) &&
+             stop.keys().hasOnly(['name', 'latitude', 'longitude', 'order']) &&
+             stop.name is string && stop.name.size() >= 1 && stop.name.size() <= 120 &&
+             isValidOptionalLatitude(stop) &&
+             isValidOptionalLongitude(stop) &&
+             (!('order' in stop) || (stop.order is int && stop.order >= 0 && stop.order <= 100));
+    }
+
+    // Supports legacy string stops AND structured stop maps { name, latitude?, longitude?, order? }
+    function isValidStopItem(stop) {
+      return (stop is string && stop.size() >= 1 && stop.size() <= 120) ||
+             isValidStopMap(stop);
+    }
+
     function isValidStopAt(stops, idx) {
-      return idx >= stops.size() ||
-             (stops[idx] is string && stops[idx].size() >= 1 && stops[idx].size() <= 120);
+      return idx >= stops.size() || isValidStopItem(stops[idx]);
     }
 
     // CEL in Firestore Rules lacks loops; validate bounded leading entries.
@@ -332,7 +434,8 @@ service cloud.firestore {
     function isValidUser(data) {
       return hasOnlyAllowedFields([
                'email', 'role', 'fullName', 'name',
-               'studentId', 'busNumber', 'pickupStop'
+               'studentId', 'busNumber', 'pickupStop',
+               'active', 'phone', 'department'
              ]) &&
              hasRequiredFields(['email', 'role']) &&
              isValidEmail(data.email) &&
@@ -341,43 +444,52 @@ service cloud.firestore {
              isValidOptionalString(data, 'name', 1, 100) &&
              isValidOptionalString(data, 'studentId', 1, 50) &&
              isValidOptionalString(data, 'busNumber', 1, 30) &&
-             isValidOptionalString(data, 'pickupStop', 1, 120);
+             isValidOptionalString(data, 'pickupStop', 1, 120) &&
+             (!('active' in data) || data.active is bool) &&
+             isValidOptionalString(data, 'phone', 0, 25) &&
+             isValidOptionalString(data, 'department', 0, 100);
     }
 
     function isValidBus(data) {
       return hasOnlyAllowedFields([
-               'busNumber', 'driverName', 'driverUid', 'status',
-               'driverStatus', 'latitude', 'longitude', 'speedKmh',
+               'busNumber', 'driverName', 'driverUid', 'activeTripId',
+               'status', 'driverStatus', 'latitude', 'longitude',
+               'speedKmh', 'locationAccuracyMeters',
                'locationTracking', 'locationUpdatedAt'
              ]) &&
              hasRequiredFields(['busNumber']) &&
              isValidBusNumberString(data.busNumber) &&
              isValidOptionalString(data, 'driverName', 1, 100) &&
              isValidOptionalString(data, 'driverUid', 0, 128) &&
+             isValidOptionalString(data, 'activeTripId', 0, 128) &&
              isValidOptionalString(data, 'status', 1, 60) &&
              (!('driverStatus' in data) || isValidTripStatus(data.driverStatus)) &&
              isValidOptionalLatitude(data) &&
              isValidOptionalLongitude(data) &&
              isValidOptionalSpeed(data) &&
+             isValidOptionalAccuracy(data) &&
              (!('locationTracking' in data) || data.locationTracking is bool) &&
              isValidOptionalTime(data, 'locationUpdatedAt');
     }
 
     function isValidBusUpdate(data) {
       return onlyAllowedKeysModified([
-               'busNumber', 'driverName', 'driverUid', 'status',
-               'driverStatus', 'latitude', 'longitude', 'speedKmh',
+               'busNumber', 'driverName', 'driverUid', 'activeTripId',
+               'status', 'driverStatus', 'latitude', 'longitude',
+               'speedKmh', 'locationAccuracyMeters',
                'locationTracking', 'locationUpdatedAt'
              ]) &&
              hasRequiredFields(['busNumber']) &&
              isValidBusNumberString(data.busNumber) &&
              (isUnchangedOptionalField('driverName') || isValidOptionalString(data, 'driverName', 0, 100)) &&
              (isUnchangedOptionalField('driverUid') || isValidOptionalString(data, 'driverUid', 0, 128)) &&
+             (isUnchangedOptionalField('activeTripId') || isValidOptionalString(data, 'activeTripId', 0, 128)) &&
              (isUnchangedOptionalField('status') || isValidOptionalString(data, 'status', 0, 60)) &&
              (isUnchangedOptionalField('driverStatus') || !('driverStatus' in data) || isValidTripStatus(data.driverStatus)) &&
              (isUnchangedOptionalField('latitude') || isValidOptionalLatitude(data)) &&
              (isUnchangedOptionalField('longitude') || isValidOptionalLongitude(data)) &&
              (isUnchangedOptionalField('speedKmh') || isValidOptionalSpeed(data)) &&
+             (isUnchangedOptionalField('locationAccuracyMeters') || isValidOptionalAccuracy(data)) &&
              (isUnchangedOptionalField('locationTracking') || !('locationTracking' in data) || data.locationTracking is bool) &&
              (isUnchangedOptionalField('locationUpdatedAt') || isValidOptionalTime(data, 'locationUpdatedAt'));
     }
@@ -466,7 +578,8 @@ service cloud.firestore {
     function isValidStudentBoarding(data, docStudentId) {
       return hasOnlyAllowedFields([
                'studentId', 'studentName', 'studentUid', 'busNumber',
-               'pickupStop', 'response', 'status', 'timestamp'
+               'pickupStop', 'response', 'status', 'timestamp',
+               'tripId', 'verificationMethod', 'verifiedByUid'
              ]) &&
              hasRequiredFields(['studentId', 'studentName', 'busNumber', 'status']) &&
              data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 50 &&
@@ -477,13 +590,17 @@ service cloud.firestore {
              isValidOptionalString(data, 'pickupStop', 0, 120) &&
              isValidOptionalString(data, 'response', 0, 40) &&
              data.status in ['WAITING', 'BOARDED', 'ABSENT'] &&
-             isValidOptionalTime(data, 'timestamp');
+             isValidOptionalTime(data, 'timestamp') &&
+             isValidOptionalString(data, 'tripId', 1, 128) &&
+             (!('verificationMethod' in data) || data.verificationMethod in ['MANUAL', 'QR_BACKEND']) &&
+             isValidOptionalString(data, 'verifiedByUid', 1, 128);
     }
 
     function isValidStudentBoardingUpdate(data, docStudentId) {
       return onlyAllowedKeysModified([
                'studentId', 'studentName', 'studentUid', 'busNumber',
-               'pickupStop', 'response', 'status', 'timestamp'
+               'pickupStop', 'response', 'status', 'timestamp',
+               'tripId', 'verificationMethod', 'verifiedByUid'
              ]) &&
              hasRequiredFields(['studentId', 'studentName', 'busNumber', 'status']) &&
              data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 50 &&
@@ -494,7 +611,10 @@ service cloud.firestore {
              (isUnchangedOptionalField('pickupStop') || isValidOptionalString(data, 'pickupStop', 0, 120)) &&
              (isUnchangedOptionalField('response') || isValidOptionalString(data, 'response', 0, 40)) &&
              data.status in ['WAITING', 'BOARDED', 'ABSENT'] &&
-             (isUnchangedOptionalField('timestamp') || isValidOptionalTime(data, 'timestamp'));
+             (isUnchangedOptionalField('timestamp') || isValidOptionalTime(data, 'timestamp')) &&
+             (isUnchangedOptionalField('tripId') || isValidOptionalString(data, 'tripId', 1, 128)) &&
+             (isUnchangedOptionalField('verificationMethod') || !('verificationMethod' in data) || data.verificationMethod in ['MANUAL', 'QR_BACKEND']) &&
+             (isUnchangedOptionalField('verifiedByUid') || isValidOptionalString(data, 'verifiedByUid', 1, 128));
     }
 
     function isValidDriverStatus(data, docBusNumber) {
@@ -559,6 +679,25 @@ service cloud.firestore {
              (prevStatus == 'ACKNOWLEDGED' && nextStatus == 'RESOLVED');
     }
 
+    function isValidBusNotice(data) {
+      return hasOnlyAllowedFields([
+               'busNumber', 'title', 'message', 'severity',
+               'createdByUid', 'tripId', 'sourceAlertId',
+               'active', 'createdAt', 'expiresAt'
+             ]) &&
+             hasRequiredFields(['busNumber', 'message', 'severity']) &&
+             isValidBusNumberString(data.busNumber) &&
+             isValidOptionalString(data, 'title', 1, 100) &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+             data.severity in ['INFO', 'WARNING', 'ALERT'] &&
+             isValidOptionalString(data, 'createdByUid', 1, 128) &&
+             isValidOptionalString(data, 'tripId', 1, 128) &&
+             isValidOptionalString(data, 'sourceAlertId', 1, 128) &&
+             (!('active' in data) || data.active is bool) &&
+             isValidOptionalTime(data, 'createdAt') &&
+             isValidOptionalTime(data, 'expiresAt');
+    }
+
     function isValidRoute(data, docBusNumber) {
       return hasOnlyAllowedFields(['busNumber', 'routeName', 'stops', 'updatedAt']) &&
              hasRequiredFields(['busNumber', 'stops']) &&
@@ -619,24 +758,57 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 2. buses/{busDocId} — Readable by all signed-in users; queryable by busNumber.
+    // 2. buses/{busDocId} — Scoped to ADMIN or assigned busNumber only.
+    //    Client list query MUST filter: .whereEqualTo("busNumber", session.busNumber)
+    //    DRIVER updates restricted to telemetry/status fields; activeTripId is immutable by DRIVER.
     match /buses/{busDocId} {
-      allow read: if isAuthenticated();
+      allow read: if isAdmin() || isSameBus(resource.data.get('busNumber', ''));
       allow create: if isAdmin() && isValidBus(request.resource.data);
       allow update: if isValidBusUpdate(request.resource.data) && (
         isAdmin() ||
         (isAssignedDriverForBus(resource.data) &&
          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
            'status', 'driverStatus', 'latitude', 'longitude', 'speedKmh',
-           'locationTracking', 'locationUpdatedAt'
+           'locationTracking', 'locationUpdatedAt', 'locationAccuracyMeters'
          ]))
       );
       allow delete: if isAdmin();
     }
 
-    // 3. studentAssignments/{docId} — Scoped reads and field-level role updates.
+    // 3. routes/{busNumber} — Scoped to ADMIN or assigned busNumber only; ADMIN-write-only.
+    match /routes/{busNumber} {
+      allow read: if isAdmin() || isSameBus(busNumber);
+      allow create: if isAdmin() && isValidRoute(request.resource.data, busNumber);
+      allow update: if isAdmin() && isValidRoute(request.resource.data, busNumber);
+      allow delete: if isAdmin();
+    }
+
+    // 4. driverStatus/{busNumber} — Scoped to ADMIN or assigned busNumber only.
+    match /driverStatus/{busNumber} {
+      allow read: if isAdmin() || isSameBus(busNumber);
+      allow create: if isValidDriverStatus(request.resource.data, busNumber) && (
+        isAdmin() ||
+        (isDriver() && isSameBus(busNumber))
+      );
+      allow update: if isValidDriverStatusUpdate(request.resource.data, busNumber) && (
+        isAdmin() ||
+        (isDriver() &&
+         isSameBus(busNumber) &&
+         isSameBus(resource.data.get('busNumber', '')))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 5. trips/{tripId} — Backend-authoritative trip lifecycle (Cloud Functions Admin SDK).
+    //    Client list query MUST filter: .whereEqualTo("busNumber", session.busNumber)
+    match /trips/{tripId} {
+      allow read: if isAdmin() || isSameBus(resource.data.get('busNumber', ''));
+      allow write: if false;
+    }
+
+    // 6. studentAssignments/{docId} — Scoped reads and field-level role updates.
     //    Driver list query MUST filter: .whereEqualTo("busNumber", driverBusNumber)
-    //    Student list query MUST filter by studentUid == auth.uid or studentId == user.studentId
+    //    Student list query MUST filter by studentUid == auth.uid or (busNumber + studentId)
     match /studentAssignments/{docId} {
       allow read: if isAdmin() ||
                      (isDriver() && isSameBus(resource.data.get('busNumber', ''))) ||
@@ -655,9 +827,8 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 4. studentStatus/{uid} — Own COMING/NOT_COMING response; visible to bus driver & admin.
+    // 7. studentStatus/{uid} — Own COMING/NOT_COMING response; visible to bus driver & admin.
     //    Driver list query MUST filter: .whereEqualTo("busNumber", driverBusNumber)
-    //    Student's users/{uid}.busNumber MUST match the busNumber written here.
     match /studentStatus/{uid} {
       allow read: if isOwner(uid) ||
                      isAdmin() ||
@@ -684,8 +855,9 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 5. studentBoarding/{studentId} — Attendance records managed by ADMIN or bus DRIVER.
-    //    Driver list query MUST filter: .whereEqualTo("busNumber", driverBusNumber)
+    // 8. studentBoarding/{studentId} — Attendance records managed by ADMIN or bus DRIVER.
+    //    QR redemption ('QR_BACKEND') is written strictly by Cloud Functions Admin SDK;
+    //    DRIVER clients cannot forge 'QR_BACKEND' or overwrite a QR-verified record's method.
     match /studentBoarding/{studentId} {
       allow read: if isAdmin() ||
                      (isDriver() && isSameBus(resource.data.get('busNumber', ''))) ||
@@ -695,56 +867,50 @@ service cloud.firestore {
                      ));
       allow create: if isValidStudentBoarding(request.resource.data, studentId) && (
         isAdmin() ||
-        (isDriver() && isSameBus(request.resource.data.busNumber))
+        (isDriver() &&
+         isSameBus(request.resource.data.busNumber) &&
+         (!('verificationMethod' in request.resource.data) ||
+          request.resource.data.verificationMethod == 'MANUAL') &&
+         (!('verifiedByUid' in request.resource.data) ||
+          request.resource.data.verifiedByUid == request.auth.uid))
       );
       allow update: if isValidStudentBoardingUpdate(request.resource.data, studentId) &&
                        isUnchangedIfPresent('studentId') && (
         isAdmin() ||
         (isDriver() &&
          isSameBus(resource.data.get('busNumber', '')) &&
-         isSameBus(request.resource.data.busNumber))
+         isSameBus(request.resource.data.busNumber) &&
+         (isUnchangedOptionalField('verificationMethod') ||
+          (resource.data.get('verificationMethod', '') != 'QR_BACKEND' &&
+           (!('verificationMethod' in request.resource.data) ||
+            request.resource.data.verificationMethod == 'MANUAL'))) &&
+         (isUnchangedOptionalField('verifiedByUid') ||
+          !('verifiedByUid' in request.resource.data) ||
+          request.resource.data.verifiedByUid == request.auth.uid))
       );
       allow delete: if isAdmin() ||
                        (isDriver() && isSameBus(resource.data.get('busNumber', '')));
     }
 
-    // 6. driverStatus/{busNumber} — Current trip status keyed by busNumber.
-    match /driverStatus/{busNumber} {
-      allow read: if isAuthenticated();
-      allow create: if isValidDriverStatus(request.resource.data, busNumber) && (
-        isAdmin() ||
-        (isDriver() && isSameBus(busNumber))
-      );
-      allow update: if isValidDriverStatusUpdate(request.resource.data, busNumber) && (
-        isAdmin() ||
-        (isDriver() &&
-         isSameBus(busNumber) &&
-         isSameBus(resource.data.get('busNumber', '')))
-      );
-      allow delete: if isAdmin();
+    // 9. qrPasses/{tokenHash} — Hashed one-time QR tokens; Admin SDK write-only.
+    match /qrPasses/{tokenHash} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
-    // 7. sosAlerts/{alertId} — Emergency alerts.
-    //    TRADEOFF NOTE: Students assigned to the same bus can read sosAlerts so
-    //    the Notifications screen can display active bus alerts. Keep 'message'
-    //    strictly non-sensitive (e.g., breakdown/delay notices, no private PII
-    //    or medical details). If sensitive alerts are added later, remove the
-    //    isStudent() read branch and publish sanitized notices to a separate
-    //    collection.
-    //    NOTE: Legacy MainActivity.kt omits 'driverUid' on create. Once all
-    //    clients send 'driverUid', require request.resource.data.driverUid == request.auth.uid.
+    // 10. sosAlerts/{alertId} — Private emergency alerts.
+    //     STUDENT read access REMOVED so private/medical emergency details are never
+    //     exposed to other students (students read sanitized busNotices instead).
     match /sosAlerts/{alertId} {
       allow read: if isAdmin() ||
-                     ((isDriver() || isStudent()) &&
-                      isSameBus(resource.data.get('busNumber', '')));
+                     (isDriver() && isSameBus(resource.data.get('busNumber', '')));
       allow create: if isValidSosAlert(request.resource.data) && (
         isAdmin() ||
         (isDriver() &&
          isSameBus(request.resource.data.busNumber) &&
          request.resource.data.status == 'ACTIVE' &&
          !request.resource.data.keys().hasAny(['acknowledgedAt', 'resolvedAt']) &&
-         (!('driverUid' in request.resource.data) ||
-          request.resource.data.driverUid == request.auth.uid))
+         request.resource.data.driverUid == request.auth.uid)
       );
       allow update: if isAdmin() &&
                        isValidSosAlertUpdate(request.resource.data) &&
@@ -755,16 +921,29 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 8. routes/{busNumber} — Published bus routes; ADMIN-write-only.
-    match /routes/{busNumber} {
-      allow read: if isAuthenticated();
-      allow create: if isAdmin() && isValidRoute(request.resource.data, busNumber);
-      allow update: if isAdmin() && isValidRoute(request.resource.data, busNumber);
+    // 11. busNotices/{noticeId} — Non-sensitive student-facing delay/safety notices.
+    //     Client list query MUST filter: .whereEqualTo("busNumber", session.busNumber)
+    match /busNotices/{noticeId} {
+      allow read: if isAdmin() || isSameBus(resource.data.get('busNumber', ''));
+      allow create: if isValidBusNotice(request.resource.data) && (
+        isAdmin() ||
+        (isDriver() &&
+         isSameBus(request.resource.data.busNumber) &&
+         (!('createdByUid' in request.resource.data) ||
+          request.resource.data.createdByUid == request.auth.uid))
+      );
+      allow update: if isAdmin() &&
+                       isValidBusNotice(request.resource.data) &&
+                       isUnchangedIfPresent('busNumber') &&
+                       isUnchangedIfPresent('createdByUid') &&
+                       isUnchangedIfPresent('createdAt') &&
+                       isUnchangedIfPresent('tripId') &&
+                       isUnchangedIfPresent('sourceAlertId');
       allow delete: if isAdmin();
     }
 
-    // 9. issues/{issueId} — Student issue reports.
-    //    Student list query MUST filter: .whereEqualTo("studentUid", currentUid)
+    // 12. issues/{issueId} — Student issue reports.
+    //     Student list query MUST filter: .whereEqualTo("studentUid", currentUid)
     match /issues/{issueId} {
       allow read: if isAdmin() ||
                      (isAuthenticated() && resource.data.get('studentUid', '') == request.auth.uid);
@@ -786,7 +965,13 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 10. Default deny for all other paths and subcollections.
+    // 13. auditLogs/{logId} — Tamper-proof append-only audit log (Admin SDK write-only).
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // 14. Default deny for all other paths and subcollections.
     match /{document=**} {
       allow read, write: if false;
     }

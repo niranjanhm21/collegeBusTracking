@@ -60,7 +60,7 @@
 | Cloud Functions Build (`tsc`) | ✅ **Passing** | `functions/src/index.ts`, `functions/src/core.ts` |
 | Cloud Functions Tests (`jest`) | ✅ **12 / 12 passing** | Includes replay & concurrent double-redemption tests |
 | Firestore 2.0 Rules Dry-Run | ✅ **Compiled** | Not deployed to production |
-| Firestore Rules Emulator Suite | ⏳ **Ready to run** | `rules-tests/firestore.rules.test.js` (not yet executed locally) |
+| Firestore Rules Emulator Suite | ✅ **7 / 7 passing** | Verified live against Firestore Emulator v1.23.0 (`rules-tests/firestore.rules.test.js`) |
 
 ---
 

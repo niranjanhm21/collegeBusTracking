@@ -417,7 +417,7 @@ fun TrackMyBusScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        etaRange != null && distanceKm != null -> {
+                        etaRange != null -> {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -426,7 +426,7 @@ fun TrackMyBusScreen(
                                 Column {
                                     Text(etaRange, style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
                                     Text(
-                                        "${formatDistance(distanceKm)} to ${matchedStop.name}",
+                                        "${formatDistance(distanceKm!!)} to ${matchedStop.name}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

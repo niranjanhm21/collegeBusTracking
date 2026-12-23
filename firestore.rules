@@ -233,18 +233,17 @@ service cloud.firestore {
       return get(userDocPath()).data;
     }
 
-    function tokenRole() {
-      return isAuthenticated() ? request.auth.token.get('role', '') : '';
-    }
-
     // Prefer Firebase Auth custom claim when non-empty; fall back to
     // admin-controlled users/{uid}.role for migration compatibility.
     function hasRole(roleName) {
-      return isAuthenticated() && (
-        (tokenRole() is string && tokenRole().size() > 0)
-          ? tokenRole() == roleName
-          : (hasUserDoc() && currentUserData().get('role', '') == roleName)
-      );
+      return isAuthenticated() && hasRoleAuthed(roleName);
+    }
+
+    function hasRoleAuthed(roleName) {
+      let tokRole = request.auth.token.get('role', '');
+      return (tokRole is string && tokRole.size() > 0)
+        ? tokRole == roleName
+        : (exists(userDocPath()) && get(userDocPath()).data.get('role', '') == roleName);
     }
 
     function isAdmin() {
@@ -259,24 +258,25 @@ service cloud.firestore {
       return hasRole('STUDENT');
     }
 
-    function tokenBusNumber() {
-      return isAuthenticated() ? request.auth.token.get('busNumber', '') : '';
-    }
-
+    // Caller must ensure isAuthenticated() before invoking userBusNumber() or userStudentId().
     function userBusNumber() {
-      return (tokenBusNumber() is string && tokenBusNumber().size() > 0)
-        ? tokenBusNumber()
-        : (hasUserDoc() ? currentUserData().get('busNumber', '') : '');
-    }
-
-    function tokenStudentId() {
-      return isAuthenticated() ? request.auth.token.get('studentId', '') : '';
+      let tokBus = request.auth.token.get('busNumber', '');
+      return (tokBus is string && tokBus.size() > 0)
+        ? tokBus
+        : (exists(userDocPath()) ? get(userDocPath()).data.get('busNumber', '') : '');
     }
 
     function userStudentId() {
-      return (tokenStudentId() is string && tokenStudentId().size() > 0)
-        ? tokenStudentId()
-        : (hasUserDoc() ? currentUserData().get('studentId', '') : '');
+      let tokSid = request.auth.token.get('studentId', '');
+      return (tokSid is string && tokSid.size() > 0)
+        ? tokSid
+        : (exists(userDocPath()) ? get(userDocPath()).data.get('studentId', '') : '');
+    }
+
+    function matchesUserStudentIdIfSet(data) {
+      let uSid = userStudentId();
+      return !('studentId' in data) ||
+             (uSid is string && (uSid.size() == 0 || data.studentId == uSid));
     }
 
     // Guards against empty-string == empty-string matches when busNumber is unset
@@ -284,9 +284,47 @@ service cloud.firestore {
       return isAuthenticated() &&
              busNumber is string &&
              busNumber.size() > 0 &&
-             userBusNumber() is string &&
-             userBusNumber().size() > 0 &&
-             userBusNumber() == busNumber;
+             matchesUserBus(busNumber);
+    }
+
+    function matchesUserBus(busNumber) {
+      let uBus = userBusNumber();
+      return uBus is string && uBus.size() > 0 && uBus == busNumber;
+    }
+
+    // Single-lookup helper combining role + busNumber verification.
+    // Preserves custom-claim-first authority: non-empty claims never fall back to /users/{uid}.
+    function isRoleOnBus(roleName, busNumber) {
+      return isAuthenticated() &&
+             busNumber is string &&
+             busNumber.size() > 0 &&
+             matchesRoleAndBus(roleName, busNumber);
+    }
+
+    function matchesRoleAndBus(roleName, busNumber) {
+      let tokRole = request.auth.token.get('role', '');
+      let tokBus = request.auth.token.get('busNumber', '');
+      let hasTokRole = tokRole is string && tokRole.size() > 0;
+      let hasTokBus = tokBus is string && tokBus.size() > 0;
+      return (hasTokRole && hasTokBus)
+        ? (tokRole == roleName && tokBus == busNumber)
+        : matchesRoleAndBusWithDoc(roleName, busNumber, tokRole, tokBus, hasTokRole, hasTokBus);
+    }
+
+    function matchesRoleAndBusWithDoc(roleName, busNumber, tokRole, tokBus, hasTokRole, hasTokBus) {
+      let docExists = exists(userDocPath());
+      let uData = docExists ? get(userDocPath()).data : {};
+      let effRole = hasTokRole ? tokRole : uData.get('role', '');
+      let effBus = hasTokBus ? tokBus : uData.get('busNumber', '');
+      return docExists &&
+             effRole == roleName &&
+             effBus is string &&
+             effBus.size() > 0 &&
+             effBus == busNumber;
+    }
+
+    function isDriverOnBus(busNumber) {
+      return isRoleOnBus('DRIVER', busNumber);
     }
 
     // ===============================================================
@@ -307,18 +345,11 @@ service cloud.firestore {
 
     // Allows updates/overwrites on legacy documents that may contain pre-existing
     // extra fields, while strictly blocking clients from ADDING or MODIFYING any
-    // field outside allowedFields.
-    function onlyAllowedKeysModified(allowedFields) {
-      let diff = request.resource.data.diff(resource.data);
+    // field outside allowedFields. Reuses a pre-computed diff to stay well below
+    // Firestore's 1,000-expression evaluation limit.
+    function onlyAllowedKeysModifiedWithDiff(diff, allowedFields) {
       return diff.addedKeys().hasOnly(allowedFields) &&
              diff.changedKeys().hasOnly(allowedFields);
-    }
-
-    // True when a field was neither added, removed, nor modified during update.
-    // Lets updates to valid fields succeed even if an untouched legacy field has
-    // an older format (while still validating every written field strictly).
-    function isUnchangedOptionalField(field) {
-      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([field]);
     }
 
     // Ensures a field cannot be modified or deleted once it exists on resource.data,
@@ -472,49 +503,51 @@ service cloud.firestore {
              isValidOptionalTime(data, 'locationUpdatedAt');
     }
 
-    function isValidBusUpdate(data) {
-      return onlyAllowedKeysModified([
-               'busNumber', 'driverName', 'driverUid', 'activeTripId',
-               'status', 'driverStatus', 'latitude', 'longitude',
-               'speedKmh', 'locationAccuracyMeters',
-               'locationTracking', 'locationUpdatedAt'
-             ]) &&
-             hasRequiredFields(['busNumber']) &&
+    function isValidBusUpdate(data, diff, affected) {
+      let allowed = [
+        'busNumber', 'driverName', 'driverUid', 'activeTripId',
+        'status', 'driverStatus', 'latitude', 'longitude',
+        'speedKmh', 'locationAccuracyMeters',
+        'locationTracking', 'locationUpdatedAt'
+      ];
+      return onlyAllowedKeysModifiedWithDiff(diff, allowed) &&
+             data.keys().hasAll(['busNumber']) &&
              isValidBusNumberString(data.busNumber) &&
-             (isUnchangedOptionalField('driverName') || isValidOptionalString(data, 'driverName', 0, 100)) &&
-             (isUnchangedOptionalField('driverUid') || isValidOptionalString(data, 'driverUid', 0, 128)) &&
-             (isUnchangedOptionalField('activeTripId') || isValidOptionalString(data, 'activeTripId', 0, 128)) &&
-             (isUnchangedOptionalField('status') || isValidOptionalString(data, 'status', 0, 60)) &&
-             (isUnchangedOptionalField('driverStatus') || !('driverStatus' in data) || isValidTripStatus(data.driverStatus)) &&
-             (isUnchangedOptionalField('latitude') || isValidOptionalLatitude(data)) &&
-             (isUnchangedOptionalField('longitude') || isValidOptionalLongitude(data)) &&
-             (isUnchangedOptionalField('speedKmh') || isValidOptionalSpeed(data)) &&
-             (isUnchangedOptionalField('locationAccuracyMeters') || isValidOptionalAccuracy(data)) &&
-             (isUnchangedOptionalField('locationTracking') || !('locationTracking' in data) || data.locationTracking is bool) &&
-             (isUnchangedOptionalField('locationUpdatedAt') || isValidOptionalTime(data, 'locationUpdatedAt'));
+             (!('driverName' in affected) || !('driverName' in data) || (data.driverName is string && data.driverName.size() <= 100)) &&
+             (!('driverUid' in affected) || !('driverUid' in data) || (data.driverUid is string && data.driverUid.size() <= 128)) &&
+             (!('activeTripId' in affected) || !('activeTripId' in data) || (data.activeTripId is string && data.activeTripId.size() <= 128)) &&
+             (!('status' in affected) || !('status' in data) || (data.status is string && data.status.size() <= 60)) &&
+             (!('driverStatus' in affected) || !('driverStatus' in data) || isValidTripStatus(data.driverStatus)) &&
+             (!('latitude' in affected) || isValidOptionalLatitude(data)) &&
+             (!('longitude' in affected) || isValidOptionalLongitude(data)) &&
+             (!('speedKmh' in affected) || isValidOptionalSpeed(data)) &&
+             (!('locationAccuracyMeters' in affected) || isValidOptionalAccuracy(data)) &&
+             (!('locationTracking' in affected) || !('locationTracking' in data) || data.locationTracking is bool) &&
+             (!('locationUpdatedAt' in affected) || isValidOptionalTime(data, 'locationUpdatedAt'));
     }
 
     // If driverUid is populated on the bus document, only that exact driver matches.
     // Falls back to matching busNumber only when driverUid is absent or empty.
     function isAssignedDriverForBus(busData) {
-      let hasAssignedUid = 'driverUid' in busData &&
-                           busData.driverUid is string &&
-                           busData.driverUid.size() > 0;
-      return isDriver() && (
-        (hasAssignedUid && busData.driverUid == request.auth.uid) ||
-        (!hasAssignedUid && isSameBus(busData.get('busNumber', '')))
+      let assignedUid = busData.get('driverUid', '');
+      let hasAssignedUid = assignedUid is string && assignedUid.size() > 0;
+      return isAuthenticated() && (
+        hasAssignedUid
+          ? (assignedUid == request.auth.uid && isDriver())
+          : isDriverOnBus(busData.get('busNumber', ''))
       );
     }
 
     function isOwnStudentAssignment(data) {
-      return isStudent() && (
-        (data.get('studentUid', '') is string &&
-         data.get('studentUid', '') == request.auth.uid) ||
-        (userStudentId() is string &&
-         userStudentId().size() > 0 &&
-         data.get('studentId', '') is string &&
-         data.get('studentId', '') == userStudentId())
-      );
+      return isStudent() && isOwnStudentAssignmentStudent(data);
+    }
+
+    function isOwnStudentAssignmentStudent(data) {
+      let uSid = userStudentId();
+      let docUid = data.get('studentUid', '');
+      let docSid = data.get('studentId', '');
+      return (docUid is string && docUid == request.auth.uid) ||
+             (uSid is string && uSid.size() > 0 && docSid is string && docSid == uSid);
     }
 
     function isValidStudentAssignment(data) {
@@ -532,19 +565,20 @@ service cloud.firestore {
              (!('boardingStatus' in data) || data.boardingStatus in ['WAITING', 'BOARDED', 'ABSENT', '']);
     }
 
-    function isValidStudentAssignmentUpdate(data) {
-      return onlyAllowedKeysModified([
-               'studentId', 'studentName', 'studentUid',
-               'busNumber', 'pickupStop', 'response', 'boardingStatus'
-             ]) &&
-             hasRequiredFields(['studentId', 'studentName', 'busNumber']) &&
+    function isValidStudentAssignmentUpdate(data, diff, affected) {
+      let allowed = [
+        'studentId', 'studentName', 'studentUid',
+        'busNumber', 'pickupStop', 'response', 'boardingStatus'
+      ];
+      return onlyAllowedKeysModifiedWithDiff(diff, allowed) &&
+             data.keys().hasAll(['studentId', 'studentName', 'busNumber']) &&
              data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 50 &&
              data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 100 &&
-             (isUnchangedOptionalField('studentUid') || isValidOptionalString(data, 'studentUid', 0, 128)) &&
+             (!('studentUid' in affected) || !('studentUid' in data) || (data.studentUid is string && data.studentUid.size() <= 128)) &&
              isValidBusNumberString(data.busNumber) &&
-             (isUnchangedOptionalField('pickupStop') || isValidOptionalString(data, 'pickupStop', 0, 120)) &&
-             (isUnchangedOptionalField('response') || !('response' in data) || data.response in ['COMING', 'NOT_COMING', 'NO RESPONSE', 'NO_RESPONSE', 'PENDING', '']) &&
-             (isUnchangedOptionalField('boardingStatus') || !('boardingStatus' in data) || data.boardingStatus in ['WAITING', 'BOARDED', 'ABSENT', '']);
+             (!('pickupStop' in affected) || !('pickupStop' in data) || (data.pickupStop is string && data.pickupStop.size() <= 120)) &&
+             (!('response' in affected) || !('response' in data) || data.response in ['COMING', 'NOT_COMING', 'NO RESPONSE', 'NO_RESPONSE', 'PENDING', '']) &&
+             (!('boardingStatus' in affected) || !('boardingStatus' in data) || data.boardingStatus in ['WAITING', 'BOARDED', 'ABSENT', '']);
     }
 
     function isValidStudentStatus(data) {
@@ -561,18 +595,19 @@ service cloud.firestore {
              isValidOptionalTime(data, 'updatedAt');
     }
 
-    function isValidStudentStatusUpdate(data) {
-      return onlyAllowedKeysModified([
-               'status', 'busNumber', 'studentUid',
-               'studentId', 'studentName', 'updatedAt'
-             ]) &&
-             hasRequiredFields(['status', 'busNumber']) &&
+    function isValidStudentStatusUpdate(data, diff, affected) {
+      let allowed = [
+        'status', 'busNumber', 'studentUid',
+        'studentId', 'studentName', 'updatedAt'
+      ];
+      return onlyAllowedKeysModifiedWithDiff(diff, allowed) &&
+             data.keys().hasAll(['status', 'busNumber']) &&
              data.status in ['COMING', 'NOT_COMING'] &&
              isValidBusNumberString(data.busNumber) &&
-             (isUnchangedOptionalField('studentUid') || isValidOptionalString(data, 'studentUid', 1, 128)) &&
-             (isUnchangedOptionalField('studentId') || isValidOptionalString(data, 'studentId', 1, 50)) &&
-             (isUnchangedOptionalField('studentName') || isValidOptionalString(data, 'studentName', 1, 100)) &&
-             (isUnchangedOptionalField('updatedAt') || isValidOptionalTime(data, 'updatedAt'));
+             (!('studentUid' in affected) || !('studentUid' in data) || (data.studentUid is string && data.studentUid.size() >= 1 && data.studentUid.size() <= 128)) &&
+             (!('studentId' in affected) || !('studentId' in data) || (data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 50)) &&
+             (!('studentName' in affected) || !('studentName' in data) || (data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 100)) &&
+             (!('updatedAt' in affected) || isValidOptionalTime(data, 'updatedAt'));
     }
 
     function isValidStudentBoarding(data, docStudentId) {
@@ -596,25 +631,32 @@ service cloud.firestore {
              isValidOptionalString(data, 'verifiedByUid', 1, 128);
     }
 
-    function isValidStudentBoardingUpdate(data, docStudentId) {
-      return onlyAllowedKeysModified([
-               'studentId', 'studentName', 'studentUid', 'busNumber',
-               'pickupStop', 'response', 'status', 'timestamp',
-               'tripId', 'verificationMethod', 'verifiedByUid'
-             ]) &&
-             hasRequiredFields(['studentId', 'studentName', 'busNumber', 'status']) &&
+    function isValidStudentBoardingUpdate(data, docStudentId, diff, affected) {
+      let allowed = [
+        'studentId', 'studentName', 'studentUid', 'busNumber',
+        'pickupStop', 'response', 'status', 'timestamp',
+        'tripId', 'verificationMethod', 'verifiedByUid'
+      ];
+      return onlyAllowedKeysModifiedWithDiff(diff, allowed) &&
+             data.keys().hasAll(['studentId', 'studentName', 'busNumber', 'status']) &&
              data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 50 &&
              data.studentId == docStudentId &&
              data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 100 &&
-             (isUnchangedOptionalField('studentUid') || isValidOptionalString(data, 'studentUid', 1, 128)) &&
+             (!('studentUid' in affected) || !('studentUid' in data) || (data.studentUid is string && data.studentUid.size() >= 1 && data.studentUid.size() <= 128)) &&
              isValidBusNumberString(data.busNumber) &&
-             (isUnchangedOptionalField('pickupStop') || isValidOptionalString(data, 'pickupStop', 0, 120)) &&
-             (isUnchangedOptionalField('response') || isValidOptionalString(data, 'response', 0, 40)) &&
+             (!('pickupStop' in affected) || !('pickupStop' in data) || (data.pickupStop is string && data.pickupStop.size() <= 120)) &&
+             (!('response' in affected) || !('response' in data) || (data.response is string && data.response.size() <= 40)) &&
              data.status in ['WAITING', 'BOARDED', 'ABSENT'] &&
-             (isUnchangedOptionalField('timestamp') || isValidOptionalTime(data, 'timestamp')) &&
-             (isUnchangedOptionalField('tripId') || isValidOptionalString(data, 'tripId', 1, 128)) &&
-             (isUnchangedOptionalField('verificationMethod') || !('verificationMethod' in data) || data.verificationMethod in ['MANUAL', 'QR_BACKEND']) &&
-             (isUnchangedOptionalField('verifiedByUid') || isValidOptionalString(data, 'verifiedByUid', 1, 128));
+             (!('timestamp' in affected) || isValidOptionalTime(data, 'timestamp')) &&
+             (!('tripId' in affected) || !('tripId' in data) || (data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128)) &&
+             (!('verificationMethod' in affected) || !('verificationMethod' in data) || data.verificationMethod in ['MANUAL', 'QR_BACKEND']) &&
+             (!('verifiedByUid' in affected) || !('verifiedByUid' in data) || (data.verifiedByUid is string && data.verifiedByUid.size() >= 1 && data.verifiedByUid.size() <= 128));
+    }
+
+    function isOwnStudentBoarding(studentId) {
+      let uSid = userStudentId();
+      return (uSid is string && uSid.size() > 0 && studentId == uSid) ||
+             (resource != null && resource.data.get('studentUid', '') == request.auth.uid);
     }
 
     function isValidDriverStatus(data, docBusNumber) {
@@ -626,13 +668,14 @@ service cloud.firestore {
              isValidOptionalTime(data, 'updatedAt');
     }
 
-    function isValidDriverStatusUpdate(data, docBusNumber) {
-      return onlyAllowedKeysModified(['busNumber', 'status', 'updatedAt']) &&
-             hasRequiredFields(['busNumber', 'status']) &&
+    function isValidDriverStatusUpdate(data, docBusNumber, diff, affected) {
+      let allowed = ['busNumber', 'status', 'updatedAt'];
+      return onlyAllowedKeysModifiedWithDiff(diff, allowed) &&
+             data.keys().hasAll(['busNumber', 'status']) &&
              isValidBusNumberString(data.busNumber) &&
              data.busNumber == docBusNumber &&
              isValidTripStatus(data.status) &&
-             (isUnchangedOptionalField('updatedAt') || isValidOptionalTime(data, 'updatedAt'));
+             (!('updatedAt' in affected) || isValidOptionalTime(data, 'updatedAt'));
     }
 
     function isValidSosAlert(data) {
@@ -654,23 +697,24 @@ service cloud.firestore {
              isValidOptionalTime(data, 'resolvedAt');
     }
 
-    function isValidSosAlertUpdate(data) {
-      return onlyAllowedKeysModified([
-               'busNumber', 'alertType', 'message', 'status',
-               'driverUid', 'latitude', 'longitude',
-               'createdAt', 'acknowledgedAt', 'resolvedAt'
-             ]) &&
-             hasRequiredFields(['busNumber', 'message', 'status']) &&
+    function isValidSosAlertUpdate(data, diff, affected) {
+      let allowed = [
+        'busNumber', 'alertType', 'message', 'status',
+        'driverUid', 'latitude', 'longitude',
+        'createdAt', 'acknowledgedAt', 'resolvedAt'
+      ];
+      return onlyAllowedKeysModifiedWithDiff(diff, allowed) &&
+             data.keys().hasAll(['busNumber', 'message', 'status']) &&
              isValidBusNumberString(data.busNumber) &&
-             (isUnchangedOptionalField('alertType') || isValidOptionalString(data, 'alertType', 1, 50)) &&
+             (!('alertType' in affected) || !('alertType' in data) || (data.alertType is string && data.alertType.size() >= 1 && data.alertType.size() <= 50)) &&
              data.message is string && data.message.size() >= 0 && data.message.size() <= 1000 &&
              data.status in ['ACTIVE', 'ACKNOWLEDGED', 'RESOLVED'] &&
-             (isUnchangedOptionalField('driverUid') || isValidOptionalString(data, 'driverUid', 1, 128)) &&
-             (isUnchangedOptionalField('latitude') || isValidOptionalLatitude(data)) &&
-             (isUnchangedOptionalField('longitude') || isValidOptionalLongitude(data)) &&
-             (isUnchangedOptionalField('createdAt') || isValidOptionalTime(data, 'createdAt')) &&
-             (isUnchangedOptionalField('acknowledgedAt') || isValidOptionalTime(data, 'acknowledgedAt')) &&
-             (isUnchangedOptionalField('resolvedAt') || isValidOptionalTime(data, 'resolvedAt'));
+             (!('driverUid' in affected) || !('driverUid' in data) || (data.driverUid is string && data.driverUid.size() >= 1 && data.driverUid.size() <= 128)) &&
+             (!('latitude' in affected) || isValidOptionalLatitude(data)) &&
+             (!('longitude' in affected) || isValidOptionalLongitude(data)) &&
+             (!('createdAt' in affected) || isValidOptionalTime(data, 'createdAt')) &&
+             (!('acknowledgedAt' in affected) || isValidOptionalTime(data, 'acknowledgedAt')) &&
+             (!('resolvedAt' in affected) || isValidOptionalTime(data, 'resolvedAt'));
     }
 
     function isValidSosStatusTransition(prevStatus, nextStatus) {
@@ -724,26 +768,131 @@ service cloud.firestore {
              isValidOptionalTime(data, 'createdAt');
     }
 
-    function isValidIssueUpdate(data) {
-      return onlyAllowedKeysModified([
-               'studentUid', 'studentName', 'studentId', 'busNumber',
-               'category', 'description', 'status', 'createdAt'
-             ]) &&
-             hasRequiredFields(['studentUid', 'busNumber', 'category', 'description', 'status']) &&
+    function isValidIssueUpdate(data, diff, affected) {
+      let allowed = [
+        'studentUid', 'studentName', 'studentId', 'busNumber',
+        'category', 'description', 'status', 'createdAt'
+      ];
+      return onlyAllowedKeysModifiedWithDiff(diff, allowed) &&
+             data.keys().hasAll(['studentUid', 'busNumber', 'category', 'description', 'status']) &&
              data.studentUid is string && data.studentUid.size() >= 1 && data.studentUid.size() <= 128 &&
-             (isUnchangedOptionalField('studentName') || isValidOptionalString(data, 'studentName', 1, 100)) &&
-             (isUnchangedOptionalField('studentId') || isValidOptionalString(data, 'studentId', 1, 50)) &&
+             (!('studentName' in affected) || !('studentName' in data) || (data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 100)) &&
+             (!('studentId' in affected) || !('studentId' in data) || (data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 50)) &&
              isValidBusNumberString(data.busNumber) &&
              data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
              data.description is string && data.description.size() >= 1 && data.description.size() <= 2000 &&
              data.status in ['OPEN', 'REVIEWED', 'RESOLVED'] &&
-             (isUnchangedOptionalField('createdAt') || isValidOptionalTime(data, 'createdAt'));
+             (!('createdAt' in affected) || isValidOptionalTime(data, 'createdAt'));
     }
 
     function isValidIssueStatusTransition(prevStatus, nextStatus) {
       return prevStatus == nextStatus ||
              (prevStatus == 'OPEN' && nextStatus in ['REVIEWED', 'RESOLVED']) ||
              (prevStatus == 'REVIEWED' && nextStatus == 'RESOLVED');
+    }
+
+    // ===============================================================
+    // Single-Diff Update Helpers (Prevent 1,000-expression CEL limit)
+    // ===============================================================
+
+    function canUpdateBus() {
+      let req = request.resource.data;
+      let res = resource.data;
+      let diff = req.diff(res);
+      let affected = diff.affectedKeys();
+      return isValidBusUpdate(req, diff, affected) && (
+        isAdmin() ||
+        (isAssignedDriverForBus(res) &&
+         affected.hasOnly([
+           'status', 'driverStatus', 'latitude', 'longitude', 'speedKmh',
+           'locationTracking', 'locationUpdatedAt', 'locationAccuracyMeters'
+         ]))
+      );
+    }
+
+    function canUpdateDriverStatus(busNumber) {
+      let req = request.resource.data;
+      let res = resource.data;
+      let diff = req.diff(res);
+      let affected = diff.affectedKeys();
+      return isValidDriverStatusUpdate(req, busNumber, diff, affected) && (
+        isAdmin() ||
+        (isDriverOnBus(busNumber) && res.get('busNumber', '') == busNumber)
+      );
+    }
+
+    function canUpdateStudentAssignment() {
+      let req = request.resource.data;
+      let res = resource.data;
+      let diff = req.diff(res);
+      let affected = diff.affectedKeys();
+      return isValidStudentAssignmentUpdate(req, diff, affected) && (
+        isAdmin() ||
+        (affected.hasOnly(['boardingStatus']) &&
+         req.get('boardingStatus', '') in ['WAITING', 'BOARDED', 'ABSENT'] &&
+         isDriverOnBus(res.get('busNumber', ''))) ||
+        (affected.hasOnly(['response']) &&
+         req.get('response', '') in ['COMING', 'NOT_COMING'] &&
+         isOwnStudentAssignment(res))
+      );
+    }
+
+    function canUpdateStudentStatus() {
+      let req = request.resource.data;
+      let diff = req.diff(resource.data);
+      let affected = diff.affectedKeys();
+      return isValidStudentStatusUpdate(req, diff, affected) &&
+             isRoleOnBus('STUDENT', req.busNumber) &&
+             (!('studentUid' in req) || req.studentUid == request.auth.uid) &&
+             matchesUserStudentIdIfSet(req) &&
+             isUnchangedIfPresent('studentUid');
+    }
+
+    function canDriverUpdateStudentBoarding(req, res, affected) {
+      return isDriverOnBus(req.busNumber) &&
+             res.get('busNumber', '') == req.busNumber &&
+             (!('verificationMethod' in affected) ||
+              (res.get('verificationMethod', '') != 'QR_BACKEND' &&
+               (!('verificationMethod' in req) ||
+                req.verificationMethod == 'MANUAL'))) &&
+             (!('verifiedByUid' in affected) ||
+              !('verifiedByUid' in req) ||
+              req.verifiedByUid == request.auth.uid);
+    }
+
+    function canUpdateStudentBoarding(studentId) {
+      let req = request.resource.data;
+      let res = resource.data;
+      let diff = req.diff(res);
+      let affected = diff.affectedKeys();
+      return isValidStudentBoardingUpdate(req, studentId, diff, affected) &&
+             isUnchangedIfPresent('studentId') && (
+        isAdmin() ||
+        canDriverUpdateStudentBoarding(req, res, affected)
+      );
+    }
+
+    function canUpdateSosAlert() {
+      let req = request.resource.data;
+      let diff = req.diff(resource.data);
+      let affected = diff.affectedKeys();
+      return isValidSosAlertUpdate(req, diff, affected) &&
+             isValidSosStatusTransition(resource.data.status, req.status) &&
+             isUnchangedIfPresent('busNumber') &&
+             isUnchangedIfPresent('createdAt') &&
+             isUnchangedIfPresent('driverUid');
+    }
+
+    function canUpdateIssue() {
+      let req = request.resource.data;
+      let diff = req.diff(resource.data);
+      let affected = diff.affectedKeys();
+      return isValidIssueUpdate(req, diff, affected) &&
+             isValidIssueStatusTransition(resource.data.status, req.status) &&
+             !affected.hasAny([
+               'studentUid', 'studentName', 'studentId', 'busNumber',
+               'category', 'description', 'createdAt'
+             ]);
     }
 
     // ===============================================================
@@ -764,14 +913,7 @@ service cloud.firestore {
     match /buses/{busDocId} {
       allow read: if isAdmin() || isSameBus(resource.data.get('busNumber', ''));
       allow create: if isAdmin() && isValidBus(request.resource.data);
-      allow update: if isValidBusUpdate(request.resource.data) && (
-        isAdmin() ||
-        (isAssignedDriverForBus(resource.data) &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-           'status', 'driverStatus', 'latitude', 'longitude', 'speedKmh',
-           'locationTracking', 'locationUpdatedAt', 'locationAccuracyMeters'
-         ]))
-      );
+      allow update: if isAuthenticated() && canUpdateBus();
       allow delete: if isAdmin();
     }
 
@@ -788,14 +930,9 @@ service cloud.firestore {
       allow read: if isAdmin() || isSameBus(busNumber);
       allow create: if isValidDriverStatus(request.resource.data, busNumber) && (
         isAdmin() ||
-        (isDriver() && isSameBus(busNumber))
+        isDriverOnBus(busNumber)
       );
-      allow update: if isValidDriverStatusUpdate(request.resource.data, busNumber) && (
-        isAdmin() ||
-        (isDriver() &&
-         isSameBus(busNumber) &&
-         isSameBus(resource.data.get('busNumber', '')))
-      );
+      allow update: if isAuthenticated() && canUpdateDriverStatus(busNumber);
       allow delete: if isAdmin();
     }
 
@@ -811,19 +948,10 @@ service cloud.firestore {
     //    Student list query MUST filter by studentUid == auth.uid or (busNumber + studentId)
     match /studentAssignments/{docId} {
       allow read: if isAdmin() ||
-                     (isDriver() && isSameBus(resource.data.get('busNumber', ''))) ||
+                     isDriverOnBus(resource.data.get('busNumber', '')) ||
                      isOwnStudentAssignment(resource.data);
       allow create: if isAdmin() && isValidStudentAssignment(request.resource.data);
-      allow update: if isValidStudentAssignmentUpdate(request.resource.data) && (
-        isAdmin() ||
-        (isDriver() &&
-         isSameBus(resource.data.get('busNumber', '')) &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['boardingStatus']) &&
-         request.resource.data.boardingStatus in ['WAITING', 'BOARDED', 'ABSENT']) ||
-        (isOwnStudentAssignment(resource.data) &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['response']) &&
-         request.resource.data.response in ['COMING', 'NOT_COMING'])
-      );
+      allow update: if isAuthenticated() && canUpdateStudentAssignment();
       allow delete: if isAdmin();
     }
 
@@ -832,26 +960,14 @@ service cloud.firestore {
     match /studentStatus/{uid} {
       allow read: if isOwner(uid) ||
                      isAdmin() ||
-                     (isDriver() && isSameBus(resource.data.get('busNumber', '')));
+                     isDriverOnBus(resource.data.get('busNumber', ''));
       allow create: if isOwner(uid) &&
-                       isStudent() &&
                        isValidStudentStatus(request.resource.data) &&
-                       isSameBus(request.resource.data.busNumber) &&
+                       isRoleOnBus('STUDENT', request.resource.data.busNumber) &&
                        (!('studentUid' in request.resource.data) ||
                         request.resource.data.studentUid == request.auth.uid) &&
-                       (!('studentId' in request.resource.data) ||
-                        userStudentId().size() == 0 ||
-                        request.resource.data.studentId == userStudentId());
-      allow update: if isOwner(uid) &&
-                       isStudent() &&
-                       isValidStudentStatusUpdate(request.resource.data) &&
-                       isSameBus(request.resource.data.busNumber) &&
-                       (!('studentUid' in request.resource.data) ||
-                        request.resource.data.studentUid == request.auth.uid) &&
-                       (!('studentId' in request.resource.data) ||
-                        userStudentId().size() == 0 ||
-                        request.resource.data.studentId == userStudentId()) &&
-                       isUnchangedIfPresent('studentUid');
+                       matchesUserStudentIdIfSet(request.resource.data);
+      allow update: if isOwner(uid) && canUpdateStudentStatus();
       allow delete: if isAdmin();
     }
 
@@ -860,36 +976,19 @@ service cloud.firestore {
     //    DRIVER clients cannot forge 'QR_BACKEND' or overwrite a QR-verified record's method.
     match /studentBoarding/{studentId} {
       allow read: if isAdmin() ||
-                     (isDriver() && isSameBus(resource.data.get('busNumber', ''))) ||
-                     (isStudent() && (
-                       (userStudentId().size() > 0 && studentId == userStudentId()) ||
-                       (resource != null && resource.data.get('studentUid', '') == request.auth.uid)
-                     ));
+                     isDriverOnBus(resource.data.get('busNumber', '')) ||
+                     (isStudent() && isOwnStudentBoarding(studentId));
       allow create: if isValidStudentBoarding(request.resource.data, studentId) && (
         isAdmin() ||
-        (isDriver() &&
-         isSameBus(request.resource.data.busNumber) &&
+        (isDriverOnBus(request.resource.data.busNumber) &&
          (!('verificationMethod' in request.resource.data) ||
           request.resource.data.verificationMethod == 'MANUAL') &&
          (!('verifiedByUid' in request.resource.data) ||
           request.resource.data.verifiedByUid == request.auth.uid))
       );
-      allow update: if isValidStudentBoardingUpdate(request.resource.data, studentId) &&
-                       isUnchangedIfPresent('studentId') && (
-        isAdmin() ||
-        (isDriver() &&
-         isSameBus(resource.data.get('busNumber', '')) &&
-         isSameBus(request.resource.data.busNumber) &&
-         (isUnchangedOptionalField('verificationMethod') ||
-          (resource.data.get('verificationMethod', '') != 'QR_BACKEND' &&
-           (!('verificationMethod' in request.resource.data) ||
-            request.resource.data.verificationMethod == 'MANUAL'))) &&
-         (isUnchangedOptionalField('verifiedByUid') ||
-          !('verifiedByUid' in request.resource.data) ||
-          request.resource.data.verifiedByUid == request.auth.uid))
-      );
+      allow update: if isAuthenticated() && canUpdateStudentBoarding(studentId);
       allow delete: if isAdmin() ||
-                       (isDriver() && isSameBus(resource.data.get('busNumber', '')));
+                       isDriverOnBus(resource.data.get('busNumber', ''));
     }
 
     // 9. qrPasses/{tokenHash} — Hashed one-time QR tokens; Admin SDK write-only.
@@ -903,21 +1002,15 @@ service cloud.firestore {
     //     exposed to other students (students read sanitized busNotices instead).
     match /sosAlerts/{alertId} {
       allow read: if isAdmin() ||
-                     (isDriver() && isSameBus(resource.data.get('busNumber', '')));
+                     isDriverOnBus(resource.data.get('busNumber', ''));
       allow create: if isValidSosAlert(request.resource.data) && (
         isAdmin() ||
-        (isDriver() &&
-         isSameBus(request.resource.data.busNumber) &&
+        (isDriverOnBus(request.resource.data.busNumber) &&
          request.resource.data.status == 'ACTIVE' &&
          !request.resource.data.keys().hasAny(['acknowledgedAt', 'resolvedAt']) &&
          request.resource.data.driverUid == request.auth.uid)
       );
-      allow update: if isAdmin() &&
-                       isValidSosAlertUpdate(request.resource.data) &&
-                       isValidSosStatusTransition(resource.data.status, request.resource.data.status) &&
-                       isUnchangedIfPresent('busNumber') &&
-                       isUnchangedIfPresent('createdAt') &&
-                       isUnchangedIfPresent('driverUid');
+      allow update: if isAdmin() && canUpdateSosAlert();
       allow delete: if isAdmin();
     }
 
@@ -927,8 +1020,7 @@ service cloud.firestore {
       allow read: if isAdmin() || isSameBus(resource.data.get('busNumber', ''));
       allow create: if isValidBusNotice(request.resource.data) && (
         isAdmin() ||
-        (isDriver() &&
-         isSameBus(request.resource.data.busNumber) &&
+        (isDriverOnBus(request.resource.data.busNumber) &&
          (!('createdByUid' in request.resource.data) ||
           request.resource.data.createdByUid == request.auth.uid))
       );
@@ -947,21 +1039,13 @@ service cloud.firestore {
     match /issues/{issueId} {
       allow read: if isAdmin() ||
                      (isAuthenticated() && resource.data.get('studentUid', '') == request.auth.uid);
-      allow create: if isStudent() &&
+      allow create: if isAuthenticated() &&
                        isValidIssue(request.resource.data) &&
                        request.resource.data.studentUid == request.auth.uid &&
-                       (!('studentId' in request.resource.data) ||
-                        userStudentId().size() == 0 ||
-                        request.resource.data.studentId == userStudentId()) &&
-                       isSameBus(request.resource.data.busNumber) &&
+                       isRoleOnBus('STUDENT', request.resource.data.busNumber) &&
+                       matchesUserStudentIdIfSet(request.resource.data) &&
                        request.resource.data.status == 'OPEN';
-      allow update: if isAdmin() &&
-                       isValidIssueUpdate(request.resource.data) &&
-                       isValidIssueStatusTransition(resource.data.status, request.resource.data.status) &&
-                       areImmutableFieldsUnchanged([
-                         'studentUid', 'studentName', 'studentId', 'busNumber',
-                         'category', 'description', 'createdAt'
-                       ]);
+      allow update: if isAdmin() && canUpdateIssue();
       allow delete: if isAdmin();
     }
 

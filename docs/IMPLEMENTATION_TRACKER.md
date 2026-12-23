@@ -6,7 +6,7 @@
 | Phase | Work | Status | Deliverables |
 |---|---|---|---|
 | 0 | Baseline & repository audit | ✅ Completed | `docs/BASELINE_AUDIT.md`, `docs/DATA_ACCESS_MATRIX.md`, `security-upgrade` branch |
-| 1 | Firestore security hardening | ✅ Completed & deployed live | Hardened `firestore.rules` (979 lines), `firestore.indexes.json` deployed to `collegebustracker-521ce`; `7/7` Emulator tests passing |
+| 1 | Firestore security hardening | ✅ Completed & deployed live | Single-diff optimized `firestore.rules` (eliminated 1,000-expr limit), `firestore.indexes.json` live on `collegebustracker-521ce`; `5/5` end-to-end Spark Emulator tests passing |
 | 2 | Secure QR attendance | ✅ Completed (local, not deployed) | `functions/` (CSPRNG + SHA-256 + atomic tx + Jest tests), CameraX + ML Kit `QrScannerScreen.kt`, `QrAttendanceRepository.kt` |
 | 3 | Driver & GPS security | ✅ Completed | Hardened `LocationTrackingService.kt`, `GpsValidator.kt`, route-specific stop coords (Mumbai demo fallback removed) |
 | 4 | App Check & Android privacy | ✅ Completed | `AppCheckInitializer.kt` (monitoring mode), `allowBackup="false"`, strict backup/extraction XML rules |

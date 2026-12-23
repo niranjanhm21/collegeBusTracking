@@ -13,7 +13,7 @@ A production-oriented **Android (Kotlin + Jetpack Compose)** application powered
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?logo=kotlin&logoColor=white"/>
   <img alt="UI" src="https://img.shields.io/badge/UI-Material%203%20Light%20%26%20Dark-1A64B8"/>
   <img alt="Firebase" src="https://img.shields.io/badge/Firebase-Auth%20%7C%20Firestore%20%7C%20App%20Check-FFCA28?logo=firebase&logoColor=black"/>
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-35%2F35%20Passing-1B7A43"/>
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-33%2F33%20Passing-1B7A43"/>
   <img alt="Lint" src="https://img.shields.io/badge/Android%20Lint-0%20Errors-1B7A43"/>
   <img alt="Rules" src="https://img.shields.io/badge/Firestore%20Rules-Deployed%20Live-1B7A43"/>
 </p>
@@ -114,7 +114,7 @@ CollegeBusTracker/
 │       ├── GpsValidatorTest.kt            # 5 unit tests
 │       └── ExampleUnitTest.kt             # 1 unit test
 ├── functions/                             # TypeScript Cloud Functions v2 + 12 Jest security tests
-├── rules-tests/                           # 7 live Firestore Emulator security rules tests
+├── rules-tests/                           # 5 end-to-end Firestore Emulator security & app-flow tests
 ├── docs/                                  # Complete 13-document technical & security suite
 ├── firestore.rules                        # Deployed live on collegebustracker-521ce
 ├── firestore.indexes.json                 # Deployed live on collegebustracker-521ce
@@ -123,7 +123,7 @@ CollegeBusTracker/
 
 ---
 
-## ✅ Verified Automated Checks (35 / 35 Passing)
+## ✅ Verified Automated Checks (33 / 33 Passing)
 
 | Suite | Command | Status |
 |---|---|---|
@@ -132,7 +132,7 @@ CollegeBusTracker/
 | Android Lint | `.\gradlew.bat lintDebug --no-daemon` | ✅ **0 errors** |
 | Cloud Functions Build | `cd functions && npm run build` | ✅ **Passing** (`tsc`) |
 | Cloud Functions Security Tests | `cd functions && npm test` | ✅ **12 / 12 passing** (`jest`, incl. replay & concurrency) |
-| Firestore Rules Emulator Tests | `cd rules-tests && npm test` | ✅ **7 / 7 passing** (Emulator v1.23.0) |
+| Firestore Rules Emulator Tests | `cd rules-tests && npm test` | ✅ **5 / 5 end-to-end passing** (Spark Student/Driver/Admin flows) |
 | Live Rules & Indexes Deploy | `firebase deploy --only firestore:indexes,firestore:rules` | ✅ **Deployed live** on `collegebustracker-521ce` |
 
 ---
